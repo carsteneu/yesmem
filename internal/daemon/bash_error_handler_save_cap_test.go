@@ -23,17 +23,21 @@ func seedBundleCapForAutoCorrect(t *testing.T, h *Handler, name, project, pollBo
 		`{"name":"poll","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(pollBody) + `},` +
 		`{"name":"reply","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(replyBody) + `}` +
 		`]`
-	resp := h.Handle(Request{
-		Method: "save_cap",
-		Params: map[string]any{
-			"name":        name,
-			"description": "two bash handlers for the bundle",
-			"scripts":     scripts,
-			"project":     project,
-			"tags":        []any{"bundle", "scheduled"},
-			"auto_active": false,
-		},
-	})
+	params := map[string]any{
+		"name":        name,
+		"description": "two bash handlers for the bundle",
+		"scripts":     scripts,
+		"tags":        []any{"bundle", "scheduled"},
+		"auto_active": false,
+	}
+	if project != "" {
+		params["project"] = project
+	} else {
+		// A bundle that belongs to no project says so; an absent scope would ask
+		// save_cap for a project the job does not have.
+		params["scope"] = "user"
+	}
+	resp := h.Handle(Request{Method: "save_cap", Params: params})
 	if resp.Error != "" {
 		t.Fatalf("seed save_cap %s: %s", name, resp.Error)
 	}
@@ -251,7 +255,7 @@ func seedLockedCap(t *testing.T, h *Handler, name, body string) {
 // stop looking while the broken script stays live.
 func TestAutoCorrect_MinimalFixDoesNotClaimSuccessWhenSaveIsRefused(t *testing.T) {
 	neutralizeClaude(t)
-	h, s := mustHandler(t)
+	h, s := mustLockedHandler(t)
 
 	body := "#!/bin/bash\nset -eu\nfor f in a b c d e f; do\n  echo processing $f\ndone\nexit 0\n"
 	fixed := "#!/bin/bash\nset -eu\nfor f in a b c d e f; do\n  echo processed $f\ndone\nexit 0\n"
@@ -314,7 +318,8 @@ func TestAutoCorrect_MinimalFixKeepsTheCapActions(t *testing.T) {
 
 	scripts := `[{"name":"run","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(body) + `}]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "action_cap", "description": "has actions", "scripts": scripts,
+		"scope": "user",
+		"name":  "action_cap", "description": "has actions", "scripts": scripts,
 		"actions": `{"setup":"node setup.js"}`,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
@@ -378,7 +383,8 @@ func TestAutoCorrect_MinimalFixTargetsTheSameScriptAsTheLookup(t *testing.T) {
 		`{"name":"run","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(handlerBody) + `}` +
 		`]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "select_cap", "description": "tool plus handler", "scripts": scripts,
+		"scope": "user",
+		"name":  "select_cap", "description": "tool plus handler", "scripts": scripts,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
 	}

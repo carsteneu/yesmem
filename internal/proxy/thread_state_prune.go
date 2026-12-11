@@ -109,6 +109,10 @@ func (s *Server) pruneThreadStateMaps() {
 	pruneThreadKeyed(s.failFingerprints, maxThreadStates)
 	s.failStateMu.Unlock()
 
+	s.retryMu.Lock()
+	pruneThreadKeyed(s.threadFingerprints, maxThreadStates)
+	s.retryMu.Unlock()
+
 	if s.msgCounters != nil {
 		s.msgCounters.prune(maxThreadStates)
 	}

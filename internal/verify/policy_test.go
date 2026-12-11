@@ -45,10 +45,12 @@ func TestPolicyDecidesOverClasses(t *testing.T) {
 	}
 }
 
-// A deploy is structurally unprovable: the verifier sees the repository, not
-// the outside world. Tolerating it is the single named exception of the
-// yesloop-done policy, and it must not leak to any other kind.
-func TestPolicyToleratesOnlyDeploy(t *testing.T) {
+// The tolerated kinds are the structurally unprovable ones: the verifier sees
+// the repository, not the outside world a deploy reached, not the user's
+// instruction behind a declined push, and not the branch behind a merge status
+// token. Tolerating them is the named exception of the yesloop-done policy, and
+// it must not leak to any other kind.
+func TestPolicyToleratesTheUnprovableDeliveryTokens(t *testing.T) {
 	deploy := Unverifiable("the outside world is out of reach")
 	deploy.Kind = "deploy"
 
@@ -59,12 +61,30 @@ func TestPolicyToleratesOnlyDeploy(t *testing.T) {
 		}
 	})
 
+	t.Run("a declined push alone is accepted", func(t *testing.T) {
+		push := Unverifiable(`the claim names no push to check: "no"`)
+		push.Kind = "push"
+		decision := YesloopDonePolicy().Decide([]Verdict{Confirmed("commit"), push})
+		if !decision.Accept {
+			t.Errorf("Accept = false, want true (reason %q, kind %q)", decision.Reason, decision.Kind)
+		}
+	})
+
+	t.Run("an unproven branch claim still blocks", func(t *testing.T) {
+		branch := Unverifiable("the branch was never fetched")
+		branch.Kind = "branch_pushed"
+		decision := YesloopDonePolicy().Decide([]Verdict{Confirmed("commit"), branch})
+		if decision.Accept {
+			t.Error("Accept = true, want false: a pushed branch is a provable claim")
+		}
+	})
+
 	t.Run("a tolerated kind does not carry another kind", func(t *testing.T) {
 		other := Unverifiable("could not decide")
 		other.Kind = "tests_green"
 		decision := YesloopDonePolicy().Decide([]Verdict{Confirmed("commit"), deploy, other})
 		if decision.Accept {
-			t.Error("Accept = true, want false: only deploy is tolerated")
+			t.Error("Accept = true, want false: only the delivery tokens are tolerated")
 		}
 		if decision.Kind != "unverifiable" {
 			t.Errorf("Kind = %q, want %q", decision.Kind, "unverifiable")

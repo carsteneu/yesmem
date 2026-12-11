@@ -31,6 +31,11 @@ type Request struct {
 	// TmpDir holds the throwaway checkouts. It is required: the verifier never
 	// picks a directory on its own.
 	TmpDir string
+	// DataDir is where the operator's language catalog lives (see
+	// claimtypes.CatalogPath). Empty means no operator catalog: the run uses the
+	// built-in entries alone, which is what a library caller and a unit test
+	// want.
+	DataDir string
 	// Budget bounds the whole run, not one command. Zero or negative means
 	// DefaultBudget.
 	Budget time.Duration
@@ -76,43 +81,31 @@ type Report struct {
 	Decision Decision
 }
 
-// The profile of a yesloop DONE report: it states a commit, a branch and a
+// The profile of a yesloop DONE report: it states a commit, a delivery and a
 // test run. A required class the report does not yield is a defect: the report
 // is incomplete, which is the report's fault, not the environment's.
 const ProfileYesloopDone = "yesloop-done"
 
 // reportProfile is a report profile: the claim groups a report of this kind must
-// contain, and the language data its quality claims work with. The language data
-// is configuration, not knowledge: a claim type never branches on a language name,
-// it looks a file's extension up here.
+// contain. The language data is not part of it: the catalog supplies that, for
+// every report, so a new language is not a change to a profile.
 type reportProfile struct {
 	requirements [][]string
-	languages    []engine.Language
 }
 
 // profiles maps a profile name to its requirements. One requirement is a group
 // of acceptable claim kinds: the report satisfies it with any one of them. The
 // test run has two forms, because an honest failure report still states a test
-// run.
+// run. The delivery has two forms as well: a pushed branch, or the declared
+// declined push of a --no-push run.
 var profiles = map[string]reportProfile{
 	ProfileYesloopDone: {
 		requirements: [][]string{
 			{"commit_exists"},
-			{"branch_pushed"},
+			{"branch_pushed", "push"},
 			{"tests_green", "tests_exit"},
 		},
-		languages: claimtypes.DefaultLanguages(),
 	},
-}
-
-// languagesFor is the language data a profile supplies. A report without a profile
-// still gets the defaults: a quality marker is a claim about the code, not about
-// the profile, and refusing it outright would only turn it into a defect.
-func languagesFor(profile string) []engine.Language {
-	if named, ok := profiles[profile]; ok && len(named.languages) > 0 {
-		return named.languages
-	}
-	return claimtypes.DefaultLanguages()
 }
 
 // commandsOutsideAllowlist lists the profile's entries the allowlist does not
@@ -159,7 +152,7 @@ func quoteList(commands []string) string {
 // metaKinds are the findings the verifier itself authors. They are not claims
 // the report stated, so a profile must not be satisfied by them and a confirmed
 // one is no evidence that the report proved anything.
-var metaKinds = map[string]bool{"profile": true, "unknown_marker": true, "worktree_clean": true}
+var metaKinds = map[string]bool{"profile": true, "unknown_marker": true, "worktree_clean": true, "catalog": true}
 
 // MaxClaims bounds the work one report may cause. Every claim can cost a git
 // traversal or a command run, so an unbounded claim count would be an unbounded
@@ -198,8 +191,46 @@ func WorktreeState(repo string) string {
 }
 
 // DefaultBudget bounds a run whose caller names no budget. A forgotten field
-// must not be the unbounded case.
-const DefaultBudget = 10 * time.Minute
+// must not be the unbounded case, and one cold suite has to fit inside a run:
+// engine.DefaultTestTimeout bounds a single command, and a run that died while
+// its first command was still allowed to finish read as "limit" for a reason the
+// report never had.
+const DefaultBudget = 20 * time.Minute
+
+// MaxBudget is the ceiling a repository's own declaration may reach. The project
+// profile is repository-controlled, so it may ask for more time than the default
+// but not for unbounded time.
+const MaxBudget = 45 * time.Minute
+
+// MaxWaitGuess is how long a caller assumes it may wait for the single verification
+// slot before its run starts. The daemon's max_wait is configurable and a CLI
+// process reads no config, so a client deadline has to assume the default it
+// documents; a shorter one would report a timeout while the verifier still works.
+const MaxWaitGuess = 10 * time.Minute
+
+// EffectiveBudget is the run budget of one verification: the declared one, the
+// fallback when nothing was declared, and never more than the ceiling. A zero
+// result means DefaultBudget.
+func EffectiveBudget(declared, fallback, ceiling time.Duration) time.Duration {
+	budget := fallback
+	if declared > 0 {
+		budget = declared
+	}
+	if budget <= 0 {
+		budget = DefaultBudget
+	}
+	if ceiling > 0 && budget > ceiling {
+		budget = ceiling
+	}
+	// A ceiling of zero would make the promise "never more than the ceiling" silently
+	// void, and a repository-controlled declaration would be unbounded. Missing means
+	// unbounded for this function, so a caller that has no ceiling to offer keeps the
+	// default rather than getting infinite time.
+	if ceiling <= 0 && budget > DefaultBudget {
+		budget = DefaultBudget
+	}
+	return budget
+}
 
 // ProfilePath is the project profile, relative to the repository root. It is
 // re-exported so a caller that reports a missing profile names the same file the
@@ -228,7 +259,8 @@ func Verify(caller context.Context, request Request) (Report, error) {
 	// file that exists and cannot be used blocks the run instead of quietly
 	// judging the report against a built-in entry the project did not choose.
 	allowlist := allowlistOrDefault(request.Allowlist, engine.DefaultCommandAllowlist)
-	languages := languagesFor(request.Profile)
+	catalog := claimtypes.LoadCatalog(request.DataDir)
+	languages := catalog.Languages()
 	var commands claimtypes.ProfileCommands
 	if request.Repo != "" {
 		project, err := claimtypes.ResolveProfile(request.Repo, languages)
@@ -318,7 +350,15 @@ func Verify(caller context.Context, request Request) (Report, error) {
 		claims = append([]Claim{{Kind: "worktree_clean"}}, claims...)
 	}
 
-	verdicts := make([]Verdict, 0, len(claims))
+	verdicts := make([]Verdict, 0, len(claims)+len(catalog.Warnings)+len(catalog.Applied))
+	// A skipped catalog entry, and an entry that changed the language data, are
+	// the verifier's own findings, like a dirty tree: they name what the
+	// operator's file did to this run, and they change no verdict.
+	for _, finding := range append(append([]string{}, catalog.Warnings...), catalog.Applied...) {
+		verdict := Confirmed(finding)
+		verdict.Kind = "catalog"
+		verdicts = append(verdicts, verdict)
+	}
 	for _, claim := range claims {
 		switch {
 		case ctx.Cancelled():
@@ -326,7 +366,10 @@ func Verify(caller context.Context, request Request) (Report, error) {
 				fmt.Sprintf("the run was cancelled before %q was judged", claim.Kind))))
 		case ctx.BudgetSpent():
 			verdicts = append(verdicts, withKind(claim, Unverifiable(fmt.Sprintf(
-				"the run budget was exhausted before %q was judged (built-in limit)", claim.Kind)).
+				"the run budget of %s was exhausted before %q was judged; raise done_verify.budget "+
+					"in config.yaml, name budget: in %s for this project, or lift done_verify.max_budget "+
+					"if it is the binding ceiling",
+				budget, claim.Kind, claimtypes.ProfilePath)).
 				WithClass(ClassLimit)))
 		default:
 			verdicts = append(verdicts, RunClaim(ctx, claim))

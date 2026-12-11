@@ -276,6 +276,8 @@ func Run(cfg Config) error {
 		if ac.Agents.DefaultBackend != "" {
 			handler.agentDefaultBackend = ac.Agents.DefaultBackend
 		}
+		handler.agentDefaultModel = ac.Agents.DefaultModel
+		handler.agentEnforceModel = ac.Agents.EnforceModel
 		handler.agentPermissionKick = ac.Agents.PermissionKick
 		handler.agentThemes = mergeAgentThemes(ac.Agents.Themes)
 		handler.SetDoneVerifyConfig(&ac.DoneVerify)
@@ -296,6 +298,9 @@ func Run(cfg Config) error {
 				log.Printf("[scheduler] invalid default_sandbox_profile %q, jobs get standard: %v", ac.DefaultSandboxProfile, err)
 			}
 		}
+		// One line about the cap sandbox lock, because it is a policy switch whose
+		// effect is otherwise only visible in a refused save.
+		applyCapsSandboxPolicy(handler, ac)
 		// Sandboxed agent runs reach the LLM through the proxy on the host
 		// loopback; ai-jail 2.x needs that port relayed into the sandbox.
 		handler.proxyForwardPort = proxyForwardPort(ac.Proxy.Listen)
@@ -354,6 +359,11 @@ func Run(cfg Config) error {
 	defer socketSrv.Close()
 	log.Println("Socket ready for MCP connections.")
 
+	// The recovery sweep above keeps every resumable row and resumes none of
+	// them, so the work waits for an operator. It runs after the socket, because
+	// a resume uses the same facilities a spawn does.
+	go handler.resumeOrphanedAgents()
+
 	// Proof of life for systemd (Type=notify). The watchdog pings only while a
 	// probe confirms the socket answers: a daemon that lives on with a dead socket
 	// is the state Restart=always cannot see. Without a notify socket nobody is
@@ -407,6 +417,7 @@ func Run(cfg Config) error {
 		// rows that never ran unsandboxed.
 		logSandboxProfilesOnLoad(handler)
 		SyncCapsFromDisk(handler, userCapsDir, "")
+		logCapsExposure(handler)
 		ExportAllCaps(handler, userCapsDir)
 	}()
 
@@ -416,7 +427,7 @@ func Run(cfg Config) error {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			changed := watcher.ScanChanged(userCapsDir)
+			changed := watcher.ScanChanged(userCapsDir, handler.projectSandboxLockEnforced())
 			for _, cf := range changed {
 				params := CapFileToParams(cf)
 				resp := handler.handleSaveCapFrom(params, cf.SourcePath)
@@ -482,7 +493,7 @@ func Run(cfg Config) error {
 				Prompt: dj.Prompt, Enabled: dj.Enabled, Recurring: dj.Recurring, Mode: dj.Mode,
 				CapName: dj.CapName, ScriptName: dj.ScriptName, Project: dj.Project, AutoCorrect: dj.AutoCorrect, AllowedPorts: dj.AllowedPorts,
 				AllowedHosts: validatedHosts(dj.AllowedHosts),
-				Sandbox:      jobSandboxProfile(dj.Sandbox), IntervalSeconds: dj.IntervalSeconds, Backend: dj.Backend, Model: dj.Model, LastRun: dj.LastRun,
+				Sandbox:      jobSandboxProfile(dj.Sandbox), IntervalSeconds: dj.IntervalSeconds, Backend: dj.Backend, Model: dj.Model, Section: dj.Section, LastRun: dj.LastRun,
 			})
 		}
 		if len(dbJobs) > 0 {
@@ -768,11 +779,13 @@ func Run(cfg Config) error {
 			return proxyRateLimitThrottled(store, 0.5)
 		}
 
-		// The narrative/quality path is a separate handle only when it uses a
-		// different model; its budget bucket exists under the same condition.
+		// The quality budget exists whenever one is configured, not only beside a
+		// separate narrative model: without the bucket every non-extraction call
+		// falls back to the extraction tracker, and an extraction overrun refuses
+		// chat replies and overrides with "extract has $... remaining".
 		separateQualityModel := ac.NarrativeModelID() != ac.ModelID()
 		var qualityTracker *extraction.BudgetTracker
-		if separateQualityModel && ac.LLM.DailyBudgetQualityUSD > 0 {
+		if ac.LLM.DailyBudgetQualityUSD > 0 {
 			qualityTracker = extraction.NewPersistentBudgetTracker(ac.LLM.DailyBudgetQualityUSD, "quality", spendAdapter)
 			log.Printf("Daily quality budget: $%.2f", ac.LLM.DailyBudgetQualityUSD)
 		}
@@ -780,6 +793,16 @@ func Run(cfg Config) error {
 		// ━━━ Global API Health Gate ━━━
 		apiGate := extraction.NewAPIGate(extractTracker, qualityTracker, 5, 0.50)
 		apiGateRef = apiGate
+		// The chat bucket is its own pot for user-facing completions. Sharing the
+		// extraction budget silenced the reply job once the extract day was spent,
+		// and sharing the quality budget did the same the next morning after the
+		// narrative runs drew it down.
+		var chatTracker *extraction.BudgetTracker
+		if ac.LLM.DailyBudgetChatUSD > 0 {
+			chatTracker = extraction.NewPersistentBudgetTracker(ac.LLM.DailyBudgetChatUSD, "chat", spendAdapter)
+			apiGate.SetChatTracker(chatTracker)
+			log.Printf("Daily chat budget: $%.2f", ac.LLM.DailyBudgetChatUSD)
+		}
 		// Feed actual token usage from API responses into budget tracking
 		extraction.OnUsage = func(model string, inputTokens, outputTokens int) {
 			inputPerM, outputPerM := ac.PricingForModel(model)
@@ -804,9 +827,11 @@ func Run(cfg Config) error {
 		// tracker: there is no quality budget to meter against, and the gate's
 		// quality bucket stays budget-neutral, exactly as before.
 		qualityOpts := meteredOpts(env, ac.ModelID(), "quality")
+		if qualityTracker != nil {
+			qualityOpts.tracker = qualityTracker
+		}
 		if separateQualityModel {
 			qualityOpts.model = ac.NarrativeModelID()
-			qualityOpts.tracker = qualityTracker
 		}
 		qualityClient, qcErr := newDaemonLLMClient(ac, qualityOpts)
 		if qcErr != nil {
@@ -1032,7 +1057,7 @@ func Run(cfg Config) error {
 			// with the same metering, api gate, per-call cap and redactor as the
 			// daemon's own paths — not a bare client outside the budget.
 			handler.SetLLMRouting(ac.LLM.Provider, ac.LLM.CompleteProvider, wiringBaseURL, func(provider, model string) (extraction.LLMClient, error) {
-				o := meteredOpts(env, model, "extract")
+				o := llmCompleteOpts(env, model, qualityTracker, chatTracker)
 				o.provider = provider
 				o.baseURL = wiringBaseURL
 				return newDaemonLLMClient(ac, o)

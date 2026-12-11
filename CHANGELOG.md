@@ -9,19 +9,206 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Read opencode session_part parts, backfill truncated sessions
+- Loop detector counts Code Mode execute as its own class
+- Model_override param, config templates, model-agnostic yesloop skill
+- Agents.default_model/enforce_model for spawn_agent
+- Accept a declined push as the delivery claim
+- Widen tools_guard dialogue window and cap description limit
+- Relax output-discipline length guidance
+- Record and hint on the OpenAI wire, not only on /v1/messages
+- Propose building a cap when no cap covers a recorded shape
+- Record opencode shell and Code-Mode work in the pattern recorder
+- Cap_delete removes the on-disk cap directory as the third stage
+- Route the Gemini Interactions wire through the pipeline
+- Give chat completions their own daily budget
+- Record cap usage, carry a job section, resume orphaned agents
+- Profile_missing is its own class, and a run gets a budget that fits
+- Init detects from the catalog, prove a hand-written profile
+- Languages are catalog data, not code
+- InterruptSession and ChildSessions on the v2 client
+- Migrate stored learnings to the annotated form
+- Annotate tool parameter names on every learning write
+- Name both harnesses for tool parameters
+- Save_cap takes an optional purpose
+- Route every cap sandbox lock through the config switch
+- Make the project sandbox lock a config switch
+- Publish the nine bundled caps as tools
+- Move a cap into a project
+- An undeclared save edits the cap that exists, and only a new name takes a project
+- A cap becomes an MCP tool only on an explicit expose
+- Check every suggested call against the registry signature
+- Generate the tools catalogue and its signatures from the MCP registry
+- Serve every cap tool script as its own MCP tool (yesmem caps-mcp)
+- Expose get_cap_catalog for the caps MCP server
+- Derive parameter types and required from the JS signature
+- Gate a deploy, and bound the tool advisor to the indexed roots
+- Judge every tool call against the request
+- Advise on the better tool, and pin the catalogue tools
+- Let a project block one of its own shell commands
+- Own the code graph daemon's unit and version
 - Keep helper scripts in the project, not in /tmp
 - Read a project's rules from the checkout that contains the session
 - Number a project's own rules from a reserved range
 
+### Changed
+
+- Timeouts follow the command, not the clock
+- Resolve the service once per stop pass, interrupt after the identity check
+- Drop the unused reset seam and fold a doubled comment
+- Name the regeneration command and drop an unused parameter
+
 ### Fixed
 
+- Neutralize private host and model literals in mirror fixtures
+- Invisible blamed options and expansion refusal (#178)
+- Review fixes for operation gate (#179)
+- Multi-blame prose scan and -- operand stop (#178)
+- Address session_part review findings
+- Phase-5 review fixes for corrected-command rule (#178)
+- Corrected command is not hard-blocked for a removed option (#178)
+- Hard-block requires operation match (#179)
+- Gate OPENAI-FWD/REV tool-msg tracing behind YESMEM_PROXY_DEBUG (#169)
+- Bound Code Mode sequence hash, sharpen dialect comment
+- Apply default_model in open-terminal and bootstrap resume paths
+- Review round — fail-closed model match, validation, codex/scheduler coverage
+- Close the review round on the declined-push claim
+- State the --no-push authority and repair the printed report template
+- Script metadata field order is an export artifact too
+- The installer counts a daemon-exported body as the same body
+- Retry detection on the OpenAI wire, keyed per thread
+- Ask for the pattern hint before the empty-catalog return
+- Record before suggesting, and keep a subagent out of the hint slot
+- Name the summary fields in the los38n comment, not the retired tokens
+- Record the installed bodies as the provenance of the nine cut bundles
+- Pin the proxy_health fixtures to the summary the bundled body emits
+- Keep NODE_OPTIONS out of both node harnesses
+- Keep NODE_OPTIONS out of the cap_delete harness
+- Stop proposing caps for repeated builds, and align the hint dialect
+- Gate the opencode hint on real activity and keep truncated text valid
+- Keep the existing-cap answer first and stop burning opencode's hints
+- Resolve the configured caps dir and keep the disk guard honest
+- Redact and neutralise a recorded example before it reaches a prompt
+- The disk guard fails closed and cannot leave the caps dir
+- Meter llm_complete against the quality budget, not extraction
+- Seed lastFire from last_run so a restart keeps the phase
+- Re-read the rework binding after a gate run, and name the caller
+- The rework reset outlives the process and covers the delivery path
+- A rework after DONE resets the DONE attempt
+- The security review's findings on the rework
+- The rework's review findings
+- Close the second review round
+- The catalog's four findings from the security review
+- The catalog keeps to what it declares
+- A generated profile carries no catalog field
+- Interrupt dormant rows in stop_all, keep a v1 install quiet
+- Do not report the interrupt's own aborted turn as work
+- Stop_agent interrupts the opencode session, not only the process
+- The guard labels are English
+- A wrong data source gets a loud label that does not claim a block
+- Close what the review round found in the excerpt
+- Say what is wrong without naming a harness as the culprit
+- The tools hint stops claiming a block that cannot happen
+- An agent message is no longer the user's requirement
+- Pre-admission compares the stored form
+- Keep every argument key in the call excerpt
+- Bound the render an import would write, and harden the backup counter
+- Compare remember() against the stored form, not the raw text
+- Guard the migration, run it once, keep the FTS text
+- Keep hash and vector consistent with the annotated content
+- Do not mangle code literals, do not swallow a fence span
+- The backup counter is monotonic and the doc bound matches the reader
+- Name both path spellings and anchor the duplicate guard
+- The cap list does not carry the documentation bodies
+- Preserve the preamble, a repeated header, and a listed empty section
+- Anchor the missing-key hint to a whole issue line
+- Keep the annotation when evolution rewrites a learning
+- Answer a missing parameter name instead of renaming keys that never arrive
+- Close the ways stored documentation could come back as something else
+- Keep every occurrence of an unmodelled section
+- Drop an unnamed section instead of refusing the import
+- The row holds a CAP.md's purpose and section list, and the sync compares them
+- Keep a CAP.md's section order and the text of unmodelled sections
+- Keep profile validation, one flag source, and the docs honest
+- The load line and the reference name the rule the switch applies
+- The move re-exports, the variant inherits
+- Four findings from the consequence review
+- Refuse a move into a path that does not exist
+- A save keeps the fields it does not name
+- Bound the requirement so the guard's own notes keep their room
+- Keep the intent note's reach, and harden what the capture keeps
+- Drop an unattributable context, and keep the answer cache per session
+- Capture the conversation per session, and with it the turn's calls
+- Quote a dropped path and keep edited text out of the log
+- Log a dropped alias with its value, and pin the branches behind it
+- Keep the text edit and write report when the alias note is added
+- Drop a decoy alias spelling so the guard judges the file the call mutates
+- Keep the alias event minimal and prove the guards judge the renamed argument
+- Rename the parameter keys a claude-code model brings along before opencode validates them
+- Tell "no such cap" from a failed read, and clean the inherited path
+- Fold the save path to its checkout, and name the way out of a generic name
+- Close the review findings on the expose gate and the scope default
+- The catalogue keeps its shadowing answer when a project row is unpublished
+- Close the review findings on the signature check
+- Use a generic home path in two test fixtures
+- Narrow the Code Mode boundaries to column 0
+- Tighten the Code Mode section boundaries
+- Keep the opencode Code Mode catalog through the custom system prompt
+- Attempt the bootstrap once, not on every poll
+- Fail closed on a project mismatch, bootstrap the daemon once, keep legacy derivations out of CAP.md
+- Split signature parameters outside quotes and literals
+- Pin the catalogue project, poll without starting the daemon, harden published tool schemas
+- Resolve a session only from proof, never from the active session
+- An orchestrator release ends the escalated attempt
+- Keep the escalation across a restart, never ack-drop a DONE
+- Deliver a DONE with its withheld verdict
+- Run the pre-check instead of demanding a verdict the agent invalidates
+- Keep an unreadable document source from pricing at zero
+- Drop the held boundary when the blob stub fires
+- Bound the calibration step and recount a prefix restored from disk
+- Price text documents as text and redact only encoded payloads
+- Stub only inside the window the budget keeps
+- Decide frozen-prefix expiry in measured token units
+- Charge non-text blocks a fixed allowance instead of tokenizing their payload
+- Stub an oversized block instead of collapsing past it
+- The suggestion must name a catalogued tool, and a failure re-opens once
+- The second retirement list and the advisor's hint budget
+- The tools advisor never refuses a call, and flattens what the model wrote
+- Name the placeholder in the allowlist refusal
+- Judge a scope against the branch's own fork point
+- Name the non-zero counters instead of letter codes
+- Inject the session id before the checks can fail
+- Stop extending a collapsed total over a raw history
+- Identify a TUI session from its directory, not the last writer
+- Start a fresh opencode session when the stored one is gone
+- Read opencode sessions from session_v2 as well
+- Follow the pages codebase-memory-mcp 0.12.1 hands out
+- Read the reference table CBM 0.12.1 puts before the rows
+- Treat a missing index as a state, not a failed scan
+- Give the bulk evolution call room for its verdict
 - Answer a mistake where it happens instead of in the tool prose
 - Install the standard rules on update, not only on setup
 - Read a missing node_modules as an environment gap
 - Read an exact flag that is also a prefix of a dangerous one
 
+### Reverted
+
+- Revert "fix(caps): record the installed bodies as the provenance of the nine cut bundles"
+
 ### Documentation
 
+- Changelog entry for #169 tracing gate
+- Document the --no-push option
+- Name the fourth provenance state a daemon save creates
+- Describe the third cap_delete store and the two hint answers
+- The language catalog, --init and --prove
+- Document caps.enforce_project_sandbox
+- Name the side effect of a move in the tool text
+- Name the precedence when two spellings of one key arrive
+- The Code Mode section ends where an instruction part opens
+- The DONE arrives with its withheld verdict
+- The verdict line is the last one, not the first
+- The DONE arrives with its verdict note
 - Spell out what a relate_learnings edge does
 - Tell a fresh installation that a project may number its rules
 - Mirror the installed master and file the helper-script rule
@@ -30,6 +217,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Bound four tightened counter assertions with their field separator
+- Pin the hint's wire shape, the subagent gate and the record-before-suggest order
+- Pin the retry gate on the OpenAI wire recorder
+- Pin the recorder and the hint on the OpenAI wire
+- Name the wait a re-added slot hold would cause
+- Pin the second git config root, XDG_CONFIG_HOME
+- Pin HOME and prove the run's verdict, not just the registry size
+- Let the stale-worktree test run the check instead of holding the slot
+- Gofmt the stop-interrupt fixture
+- Pin what the export backs up and what it treats as noise
+- Expect the conversation module the guard branch added
+- Hold the nudge exception and the isolation in both directions
+- Pin that the Claude Code guard request carries no shared conversation
+- Install the new alias module with the bundle
+- Rewrite the five tests to the contract the gate now has
+- Rename the estimator's blob helper so it cannot collide with the blob-stub tests
+- Drop an assertion the band check already guarantees
+- Pin the budget-drift behaviour of the blob stub
+- Reproduce the Base64 estimate overcount and the collapse loop
+- Pin the oversized-block collapse repro
+- The v2 installer ships the tools guard and the pinning module
 - Wait for the release write instead of reading the recorder once
 - Give the agent-process fixture a script instead of a renamed applet
 - Give the argv fixture the name its applet dispatches on

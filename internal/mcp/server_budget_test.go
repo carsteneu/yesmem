@@ -11,7 +11,13 @@ import (
 // Raised from 30000 after bilingual query_en addition on search + deep_search
 // (mixed-language sessions require both lanes to be described in the schema).
 // Earlier raise: 27000 → 30000 for Cap-Spec v1.1 migration (save_cap scripts JSON array).
-const maxToolDefChars = 60000
+// Raised 60000 → 61000 with move_cap (75th tool, caps area): the entry costs ~450
+// chars, and save_cap's scripts/requires descriptions had to become honest about
+// field inheritance at the same time. The tool COUNT budget below is now at its
+// ceiling, so the next capability is a consolidation question, not a budget one.
+// Raised 61000 → 61050 with spawn_agent's model_override (2026-12-10): the new
+// bool parameter costs ~50 chars of schema even with a terse description.
+const maxToolDefChars = 61050
 
 func TestToolDefinitionBudget(t *testing.T) {
 	srv := &Server{}

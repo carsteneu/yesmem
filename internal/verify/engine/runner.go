@@ -558,6 +558,10 @@ func PrepareProfileCommand(command string, allowlist, profileCommands []string) 
 			// refusal does not say what the profile would have accepted.
 			reason += "; the project profile allows exactly " + quoteCommands(profileCommands)
 		}
+		// A runner that names its target in the call — a spec file, one test name
+		// — can never match an exact entry, so the way out has to be named too.
+		reason += fmt.Sprintf("; an entry may end in %q to admit the arguments of a single run",
+			" "+ProfilePlaceholder)
 		problem := Unverifiable(reason).
 			WithCommand(command).
 			WithClass(ClassEnvironment)
@@ -566,12 +570,23 @@ func PrepareProfileCommand(command string, allowlist, profileCommands []string) 
 	return prepareAllowedCommand(command)
 }
 
-// IsProfileCommand reports whether a command is exactly one of the project's own
-// entries.
+// ProfilePlaceholder is the token a profile entry may end with. It stands for
+// the arguments a single run adds — the one spec file, the one test name — and
+// for none.
+//
+// Without it a runner whose invocation names its target can never be admitted: a
+// Playwright run names the spec under test, a unittest run names one module, and
+// an entry that had to spell each of them out would never match the next task.
+// The prefix is the guard: the tool and its subcommand stay fixed.
+const ProfilePlaceholder = "*"
+
+// IsProfileCommand reports whether a command is one of the project's own entries.
 //
 // Token equality over the whole argv, not a prefix and no pattern: the profile
 // names the command its stack runs, and an extra argument changes what runs, so
-// only the entry itself is admitted.
+// only the entry itself is admitted. An entry whose last token is
+// ProfilePlaceholder admits further tokens after its prefix; the placeholder is a
+// token of its own at the end, never a suffix inside one.
 func IsProfileCommand(command string, profileCommands []string) bool {
 	argv, err := SplitCommand(command)
 	if err != nil || len(argv) == 0 {
@@ -579,7 +594,18 @@ func IsProfileCommand(command string, profileCommands []string) bool {
 	}
 	for _, entry := range profileCommands {
 		expected, err := SplitCommand(entry)
-		if err != nil || len(expected) == 0 || len(expected) != len(argv) {
+		if err != nil || len(expected) == 0 {
+			continue
+		}
+		open := expected[len(expected)-1] == ProfilePlaceholder
+		if open {
+			expected = expected[:len(expected)-1]
+			// A placeholder alone would admit every command; the entry must name
+			// the tool it stands for.
+			if len(expected) == 0 || len(argv) < len(expected) {
+				continue
+			}
+		} else if len(expected) != len(argv) {
 			continue
 		}
 		matched := true

@@ -236,17 +236,22 @@ func (h *Handler) acceptCapProposal(capName, project, scriptName, newBody string
 	}
 	if len(activeMeta.Scope) > 0 {
 		saveParams["scope"] = activeMeta.Scope
+	} else if active.Project == "" {
+		// A project-independent row keeps its binding: the accepted proposal
+		// must land on the row it was built from, not on whatever the
+		// resolution would find now.
+		saveParams["scope"] = "user"
 	}
 	if len(activeMeta.Actions) > 0 {
-		// save_cap only takes actions from the params; omitting them emptied the
-		// cap's actions on every accepted proposal.
+		// The accepted proposal keeps the cap's own actions. save_cap would inherit
+		// them from the row it edits; the explicit value states the intent.
 		if actionsJSON, aErr := json.Marshal(activeMeta.Actions); aErr == nil {
 			saveParams["actions"] = string(actionsJSON)
 		}
 	}
 	if len(activeMeta.Requires) > 0 {
-		// Same class as actions: a declared list wins over detection, so omitting
-		// it replaced the cap's declaration with a scan of the proposed body.
+		// A declared list wins over detection: the proposed body is scanned only when
+		// the cap declared nothing.
 		saveParams["requires"] = strings.Join(activeMeta.Requires, ",")
 	}
 

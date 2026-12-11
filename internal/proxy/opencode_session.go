@@ -19,6 +19,28 @@ func opencodeSessionID(h http.Header) string {
 	return headerCI(h, "x-session-affinity")
 }
 
+// trackOpencodeSessionIdentity persists the active session for whoami and
+// registers the client's own PID, so session resolution does not fall back to
+// the global last-writer-wins entry (see Learning #89986). OpenCode has no
+// hooks — the proxy is the only source of session identity.
+func (s *Server) trackOpencodeSessionIdentity(r *http.Request, ocSessionID string) {
+	if ocSessionID == "" {
+		return
+	}
+	s.queryDaemon("set_proxy_state", map[string]any{
+		"key":   "active_session_opencode",
+		"value": "opencode:" + ocSessionID,
+	})
+	// Deterministische Instanz-Identität: Peer-Socket → PID → register_pid.
+	if pid := peerSessionPID(s.cfg.ListenAddr, r.RemoteAddr); pid > 0 {
+		s.queryDaemon("register_pid", map[string]any{
+			"session_id":   "opencode:" + ocSessionID,
+			"pid":          float64(pid),
+			"source_agent": "opencode",
+		})
+	}
+}
+
 // anthropicThread resolves the thread ID for /v1/messages requests and says
 // whether that key names a session.
 // Priority: X-Claude-Code-Session-Id header > opencode session header

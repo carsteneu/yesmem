@@ -306,6 +306,16 @@ func mustHandler(t *testing.T) (*Handler, *storage.Store) {
 	return h, s
 }
 
+// mustLockedHandler is mustHandler with the project sandbox lock switched on
+// (config caps.enforce_project_sandbox=true). The tests that pin the lock use it
+// so the switch's off default cannot quietly disable them.
+func mustLockedHandler(t *testing.T) (*Handler, *storage.Store) {
+	t.Helper()
+	h, s := mustHandler(t)
+	h.capsSandboxLockEnabled = true
+	return h, s
+}
+
 // mustFileHandler opens a handler on a file-backed store: session pins live in
 // runtime.db, permanent pins in yesmem.db — separate tables with independent ID
 // sequences, as in production. Reach for it whenever a test reads a row back that

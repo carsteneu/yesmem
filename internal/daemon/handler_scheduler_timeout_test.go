@@ -38,7 +38,8 @@ func TestResolveBashCommand_ReturnsTheDeclaredScriptTimeout(t *testing.T) {
 
 	scripts := `[{"name":"scan","kind":"handler","runtime":"bash","lang":"bash","timeout":120,"body":"echo scan\nexit 0\n"}]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "timed_cap", "description": "declares its runtime", "scripts": scripts,
+		"scope": "user",
+		"name":  "timed_cap", "description": "declares its runtime", "scripts": scripts,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
 	}
@@ -59,7 +60,8 @@ func TestResolveBashCommand_NoDeclaredTimeoutIsZero(t *testing.T) {
 
 	scripts := `[{"name":"plain","kind":"handler","runtime":"bash","lang":"bash","body":"echo plain\nexit 0\n"}]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "plain_cap", "description": "no runtime declared", "scripts": scripts,
+		"scope": "user",
+		"name":  "plain_cap", "description": "no runtime declared", "scripts": scripts,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
 	}

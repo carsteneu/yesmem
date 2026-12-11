@@ -149,8 +149,8 @@ func TestNudgeWithoutACredentialPassesWithAReason(t *testing.T) {
 // The two purposes ask different questions, so one entry may never answer the other: the cache key carries
 // the purpose, not only rules, subject, tool and model.
 func TestCacheKeySeparatesThePurposes(t *testing.T) {
-	guardKey := cacheKey("rules", "subject", "skill", "m", PurposeGuard)
-	nudgeKey := cacheKey("rules", "subject", "skill", "m", PurposeNudge)
+	guardKey := cacheKey("rules", "subject", "skill", "m", PurposeGuard, "ses_a")
+	nudgeKey := cacheKey("rules", "subject", "skill", "m", PurposeNudge, "ses_a")
 
 	if guardKey == nudgeKey {
 		t.Fatal("a nudge answer must not be served to a guard call")

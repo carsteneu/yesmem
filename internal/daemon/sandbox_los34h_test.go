@@ -190,7 +190,7 @@ func TestLos34hExecuteCapRefusesProjectBoundWithoutProfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs bash on PATH")
 	}
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	isolateHomeAt(t, t.TempDir())
 	los35bUnsandboxed(t, h)
 	// The caller states its project the way a real call does (session or cwd); a
@@ -248,7 +248,7 @@ func TestLos34hExecuteCapBindingShapes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h, _ := mustHandler(t)
+			h, _ := mustLockedHandler(t)
 			isolateHomeAt(t, t.TempDir())
 			los35bUnsandboxed(t, h)
 			insertCapRow(t, h, "los34h_shape", tc.project, "echo ok", "", tc.scope)

@@ -217,7 +217,7 @@ func TestEstimateTotalTokens_WithPreviousActual(t *testing.T) {
 	}
 
 	// Simulate API response: 100k actual with 20 messages
-	s.sawtoothTrigger.UpdateAfterResponse("t1", 100000, 20)
+	s.sawtoothTrigger.UpdateAfterResponse("t1", 100000, 20, false)
 
 	// Now with 30 messages (10 new): should be ~100k + delta for 10 new messages
 	totalWithActual := s.estimateTotalTokens("t1", msgs, overhead)
@@ -256,7 +256,7 @@ func TestEstimateTotalTokens_FallbackOnMessageShrink(t *testing.T) {
 	s.sawtoothTrigger = NewSawtoothTrigger(0, 200000, 80000)
 
 	// Simulate: last response had 40 messages
-	s.sawtoothTrigger.UpdateAfterResponse("t1", 200000, 40)
+	s.sawtoothTrigger.UpdateAfterResponse("t1", 200000, 40, false)
 
 	// Now only 20 messages (e.g. new session or collapse)
 	msgs := make([]any, 20)

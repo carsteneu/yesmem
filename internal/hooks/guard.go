@@ -63,6 +63,21 @@ func formatGuardOutput(d GuardDecision) string {
 	return ""
 }
 
+// guardRequestFor is the request the hook path builds: this invocation's payload and nothing else. Unlike the
+// opencode plugin, whose context hook carries a conversation the adapter has to keep per session, this path
+// sends no conversation context at all — so there is no cross-session state here that could leak. The split is
+// kept in a function of its own so a test can hold that property.
+func guardRequestFor(hook HookInput, rules, dataDir string) guard.Request {
+	return guard.Request{
+		Tool:      hook.ToolName,
+		ToolInput: hook.ToolInput,
+		CWD:       hook.CWD,
+		SessionID: hook.SessionID,
+		Rules:     rules,
+		DataDir:   dataDir,
+	}
+}
+
 // RunGuard reads PreToolUse JSON from stdin, judges the call through the guard core, and outputs the decision
 // in Claude Code's hook format. Always exits 0: BLOCK is signaled via hookSpecificOutput.permissionDecision
 // ("deny"), SUGGEST via additionalContext, PASS via silence (no stdout). An exit 2 would make Claude Code
@@ -100,14 +115,7 @@ func RunGuard(dataDir string) {
 	// filesystem scan fails — pass through conservatively.
 	rules = setup.FilterStaleSkillRules(rules, setup.LoadAgentLoadableSkillNames())
 
-	decision := guard.Check(guard.Request{
-		Tool:      hook.ToolName,
-		ToolInput: hook.ToolInput,
-		CWD:       hook.CWD,
-		SessionID: hook.SessionID,
-		Rules:     rules,
-		DataDir:   dataDir,
-	})
+	decision := guard.Check(guardRequestFor(hook, rules, dataDir))
 
 	cooldownPath := filepath.Join(dataDir, "guard_state.db")
 

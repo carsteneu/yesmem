@@ -249,9 +249,9 @@ func TestLos26b_SawtoothStateIsPruned(t *testing.T) {
 	st := NewSawtoothTrigger(time.Hour, 700000, 400000)
 
 	st.SetSentEstimate("los26b-old", 1000)
-	st.UpdateAfterResponse("los26b-old", 100000, 20)
+	st.UpdateAfterResponse("los26b-old", 100000, 20, false)
 	st.SetSentEstimate("los26b-new", 1000)
-	st.UpdateAfterResponse("los26b-new", 200000, 30)
+	st.UpdateAfterResponse("los26b-new", 200000, 30, false)
 
 	// Age the old thread beyond the TTL (same package: direct state access).
 	st.mu.Lock()
@@ -405,7 +405,7 @@ func TestLos26b_ResponseDuringLoadWins(t *testing.T) {
 	loading := make(chan int, 1)
 	go func() { loading <- st.GetLastTokens("los26b-racing") }()
 	<-started
-	st.UpdateAfterResponse("los26b-racing", 999, 5)
+	st.UpdateAfterResponse("los26b-racing", 999, 5, false)
 	close(release)
 	<-loading
 
@@ -539,7 +539,7 @@ func TestLos26b_PauseTriggerSurvivesColdLoad(t *testing.T) {
 	var saved string
 	st := NewSawtoothTrigger(30*time.Minute, 200000, 100000)
 	st.SetPersistFunc(func(key, value string) { saved = value })
-	st.UpdateAfterResponse("los26b-pause", 150000, 20)
+	st.UpdateAfterResponse("los26b-pause", 150000, 20, false)
 	if !strings.Contains(saved, `"ts":`) {
 		t.Fatalf("persisted state carries no response time, so a cold load cannot see the idle gap: %s", saved)
 	}

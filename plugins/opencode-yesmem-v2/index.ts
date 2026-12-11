@@ -21,8 +21,12 @@ import { codeNavGuard, type ToolCallEvent, type ToolResultEventLike } from "./co
 import { injectYesMemToolContext } from "./context"
 import { failureLearn } from "./failure_learn"
 import { idleReminder, type ContextEvent } from "./idle_reminder"
+import { debugLog } from "./log"
 import { ledgerNudge } from "./ledger_nudge"
+import { paramHint } from "./param_hint"
 import { ruleGuard, type ToolResultEvent } from "./rule_guard"
+import { pinTools } from "./pin_tools"
+import { toolsGuard } from "./tools_guard"
 import { YesMemRPC } from "./rpc"
 import { sessionTracker, type HostEvent } from "./session"
 import { shellEnvironment, type ShellCreateEvent } from "./shell"
@@ -41,6 +45,7 @@ export default Plugin.define({
       const rpc = new YesMemRPC()
       const codeNav = codeNavGuard(rpc, directory)
       const guard = ruleGuard(rpc, directory)
+      const tools = toolsGuard(rpc, directory)
       const learn = failureLearn(rpc, directory)
       const resolve = autoResolve(rpc, directory)
       const session = sessionTracker(rpc)
@@ -57,20 +62,38 @@ export default Plugin.define({
       )
       const ledger = ledgerNudge(rpc)
       const idle = idleReminder()
+      const hint = paramHint()
 
       // v1 primed the project index without waiting for it, and activation must not stall on the daemon:
       // `Plugin.awaitActivation` gates session entry points on this effect completing. Priming goes through
       // the guard, so it asks the same question in the same shape and fills the probe cache.
       yield* Effect.promise(() => codeNav.prime()).pipe(Effect.forkScoped)
+      // The catalogue pinning must run after the MCP provider has discovered its servers (its transform is
+      // what creates the tool ids a pin updates), so it polls instead of running at activation. Forked: it is
+      // bookkeeping, and nothing may wait on it.
+      yield* pinTools(context.tool).pipe(Effect.forkScoped)
 
       // Returns the message the call must be rejected with, or undefined to let it run.
       async function before(event: ToolCallEvent): Promise<string | undefined> {
+        // Context rides on the call regardless of what the checks decide: it is not a
+        // verdict. Injected before them on purpose — the guard asks the daemon, and a
+        // throw here used to skip the injection, leaving the daemon to attribute the
+        // call to whichever session it saw last (2026-11-15: two spawned agents were
+        // bound to a foreign caller that way).
+        injectYesMemToolContext(event, directory)
+        const input = event?.input as Record<string, unknown> | undefined
+        if (typeof event?.tool === "string" && event.tool.startsWith("yesmem_") && typeof input?._session_id !== "string") {
+          // Should be unreachable: a yesmem_ call without an id is attributed by guesswork.
+          // Worth a line, because silence is how this went unseen.
+          debugLog("inject", `missing session id tool=${event.tool} sess=${event.sessionID ? "y" : "n"}`)
+        }
         const blocked = await codeNav.before(event)
         if (blocked) return blocked
-        const violation = await guard.before(event)
+        // Both questions go out together and overlap on the wire, so the added cost is the slower of the two,
+        // not the sum: a stall in the advisor costs up to its own 8s bound on a call it was asked about, and
+        // nothing on the calls it skips.
+        const [violation] = await Promise.all([guard.before(event), tools.before(event)])
         if (violation) return violation
-        // Session and cwd context rides on every yesmem_ tool call.
-        injectYesMemToolContext(event, directory)
         return undefined
       }
 
@@ -108,6 +131,12 @@ export default Plugin.define({
           // whatever is current. code_nav comes first because it only annotates and never rewords, so the
           // guard's notice keeps its leading position.
           codeNav.after(event as unknown as ToolResultEventLike)
+          // The parameter hint annotates like code_nav and never rewords: it appends to the failure and runs
+          // before the two advising guards so their notices keep the leading position. It fires only on a
+          // call that died on a missing canonical key (param_hint.ts).
+          hint.after(event)
+          // Before the guard: the rule guard's notice prepends last and keeps the leading position it had.
+          tools.after(event as unknown as ToolResultEvent)
           guard.after(event as ToolResultEvent)
           yield* attempt(() => learn.after(event as ToolResultEvent))
           yield* attempt(() => resolve.after(event as ToolResultEvent))
@@ -116,8 +145,14 @@ export default Plugin.define({
 
       // Message-level hooks run in registration order. The guard capture must see the request BEFORE the
       // nudges patch it, and every nudge only touches the terminal user message (prompt-cache safety).
+      // The session id is what keeps a capture out of another session's judgement: the hook fires for every
+      // session of this location, and the plugin is one instance for all of them (2026-11-15/#128348).
       yield* context.session.hook("context", (event) =>
-        Effect.sync(() => guard.capture((event as { messages: ReadonlyArray<any> }).messages)),
+        Effect.sync(() => {
+          const captured = event as { messages: ReadonlyArray<any>; sessionID?: string }
+          guard.capture(captured.messages, captured.sessionID)
+          tools.capture(captured.messages, captured.sessionID)
+        }),
       )
       // The nudge modules take the host event structurally (they read `messages` and patch the terminal
       // human message), so the cast widens through unknown: the host's SessionContext carries readonly

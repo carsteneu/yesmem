@@ -45,7 +45,7 @@ The proxy can only inject content when a request passes through. For idle sessio
 
 ### 22.4 Session Identity Resolution
 
-Six-step resolution (`provenSessionID`) for mapping tool calls to sessions. Every step below counts as *proof*: the caller is identified by something it presents, not by a guess.
+Seven-step resolution (`provenSessionID`) for mapping tool calls to sessions. Every step below counts as *proof*: the caller is identified by something it presents, not by a guess.
 
 | Priority | Method | Source | Reliability |
 |----------|--------|--------|-------------|
@@ -55,12 +55,15 @@ Six-step resolution (`provenSessionID`) for mapping tool calls to sessions. Ever
 | 4 | `_caller_pid` → PID file on disk | `$dataDir/sessions/$PID` | High (repopulates pidMap) |
 | 5 | `_caller_pid` → `agents` row | `AgentGetByPID` (bridge stores the backend PID) | High, parallel-safe |
 | 6 | Caller working directory → `agents` row | `agentByCallerCWD` | High when the CWD is unique |
+| 7 | Caller working directory → unique opencode root session | `sessionByCallerCWD` (only when exactly one root session runs there and it belongs to no agent row) | High when the CWD is unique |
 
 Steps 3-5 only run when the PID actually belongs to an agent (`callerPIDIsAgent`). A PID registered for more than one session yields no result rather than a coin flip.
 
-`resolveSessionID` adds one **unproven** last resort on top: `resolveActiveSessionFallback`, the session the proxy or idle tick saw last. That is last-writer-wins across every session on the machine and is not an identification; paths that must hold a caller to its identity use `provenSessionID` directly.
+`resolveSessionID` answers from those seven sources only. The former last resort — `resolveActiveSessionFallback`, the session the proxy or idle tick saw last — is gone: it was last-writer-wins across every session on the machine, so a caller that proved nothing was answered with, and wrote to, a foreign row (Learning #129767). A handler that gets no identity either returns `caller identity unknown: pass <key>` or writes no owner/recipient.
 
-**PID persistence:** `hook-think` writes PID→session_id files to `$dataDir/sessions/$PID` on every `UserPromptSubmit`. Survives daemon restarts — MCP server can read PID files on startup.
+The MCP layer decides which host's session variable counts by the **direct parent process** (Linux: `/proc/<ppid>`), so a Claude session started from an opencode shell no longer answers as an opencode session. Where the parent cannot be read, the environment chain applies.
+
+**PID persistence:** the daemon writes PID→session_id files to `$dataDir/sessions/$PID` in `handleRegisterPID`, for `opencode` and `codex` callers only; `RebuildFromPIDFiles` restores the pidMap from them on daemon start. The old hook-think writer is retired.
 
 ### 22.5 Broadcast (1:n)
 
@@ -78,7 +81,7 @@ When multiple agents share the same long-term memory, specific protections preve
 | Risk | Mitigation | Implementation |
 |------|-----------|----------------|
 | **Dialog content floods learnings** | Dialog-Extract-Block | `PreFilterMessages` detects dialog injection markers (`send_to`, `Dialog-Partner`, `BROADCAST`) and skips both injection + assistant response |
-| **Duplicate learnings across agents** | Cross-session dedup | `BigramJaccard` in pre-admission checks against last 50 learnings of the project. Agent-role aware: same topic from different roles = kept (divergence), same topic from same role = deduped |
+| **Duplicate learnings across agents** | Cross-session dedup | `BigramJaccard` (and `TokenSimilarity` ≥ 0.5) in pre-admission against the project's BM25 top 20 plus a fallback scan over up to 100 learnings of the same category. Agent-role aware: same topic from different roles = kept (divergence), same topic from same role = deduped |
 | **Conflicting learnings** | Conflict detection | Pre-admission logs cross-agent divergence when similar content (TokenSimilarity ≥ 0.5) comes from different `agent_role`s — both learnings kept, conflict logged |
 | **Associative context pollution** | Agent-role scoping | `hybrid_search` enriched results include `agent_role` field. Score-boost infrastructure ready for role-based filtering when agents set their role |
 | **Persona drift** | Base persona only | Persona directive loaded as base (`user_id=default`). Describes the **user**, not Claude's role. No role-overlays — subagents get role context via their prompt |
@@ -132,7 +135,7 @@ Note: `spawn_agent` has **no** `max_runtime` parameter. Runtime is a daemon-wide
 **PTY Bridge Architecture:**
 ```
 Daemon → spawns `claude` or `codex` CLI as PTY subprocess
-       → Unix socket pair: main.sock (output) + main.sock.inject (input)
+       → Two unix sockets derived from the agent id: `$dataDir/<agent-id>.sock` (output) + `<agent-id>.sock.inject` (input)
        → Terminal opened via gnome-terminal/xterm for visual monitoring
        → Heartbeat monitors liveness + delivers pending messages
        → On exit: sockets cleaned up, the agent row stays (status error/stopped) for the orchestrator
@@ -147,7 +150,7 @@ pending → spawning → running → paused → stopped/error
 
 There is no `frozen` state written by the limit enforcer: `enforceAgentLimits` stops (status `stopped`), and the idle/done guards pause (status `paused`, process alive).
 
-**Spawn parameters:** `max_turns` has two distinct meanings. As a spawn argument it only reaches the backend argv in the claude non-resume branch (`--max-turns`). The cap the daemon actually enforces for every backend is a **relay-turn** count read from `agents.max_turns` (`heartbeat.relayAgentMessages`, default 30). `model` (string) overrides the default model for the agent backend (e.g. `claude-sonnet-4-6`).
+**Spawn parameters:** `max_turns` is stored on the row at spawn and is the cap the daemon enforces for every backend: `relayAgentMessages` reads the row's own value first and falls back to `agents.max_turns` (default 30) only when the row named none. The value additionally reaches the backend argv in the claude non-resume branch (`--max-turns`). `model` (string) overrides the default model for the agent backend (e.g. `claude-sonnet-4-6`).
 
 ### 22.11 Multi-Backend Support
 
@@ -170,8 +173,7 @@ spawn_agent(project="yesmem", section="recherche", backend="codex")
 - YesMem registered as MCP server in Codex config
 
 **Backend abstraction in `handler_agents.go`:**
-- `buildAgentCommand()` switch on backend for CLI args
-- `ensureAgentPermissions()` only for Claude (pre-approve MCP tools in `.claude/settings.json`)
+- The backend switch lives inline in `spawnAgentProcess()` (`handler_agents.go`); there is no separate `buildAgentCommand()` and no `ensureAgentPermissions()` any more
 - Initial prompt: one shared goroutine for **all** backends. It waits 15s (opencode's TUI needs that long), accepts the MCP trust dialog with Enter — which selects `1. Use this and all future...`, i.e. lasting trust for that worktree's MCP servers — then writes the prompt body and a separate `\r` 300ms later. Only on initial spawn, never on resume
 
 ### 22.12 Heartbeat & Message Delivery
@@ -187,7 +189,7 @@ Agent B sends send_to(target=C) → message stored in agent_messages table
 
 - **Heartbeat interval:** the daemon runs a 1s ticker that monitors agent liveness (`heartbeat.go`)
 - **`heartbeat_at` is not sent by the agent.** It is written when the agent calls `update_agent_status` or touches its scratchpad, nothing else
-- **Freeze detection:** agents are paused after N unread relay messages (relay counter), not put into a `frozen` state
+- **Relay-cap detection:** agents are stopped (`status stopped`, via `stopAgentForLimit`) once the relay counter reaches `max_turns`; nothing is frozen
 - **Delivery tracking:** per-message `delivered`, `delivered_at`, `delivery_retries`, `delivery_failed`
 
 ### 22.12b Agent Supervision
@@ -235,7 +237,7 @@ The `/swarm` skill provides a structured protocol for multi-agent orchestration:
 - **Agent A (Orchestrator):** reads plan, spawns sub-agents, monitors progress, writes report
 - **Communication:** scratchpad (primary) + send_to (secondary)
 - **DAG mode:** execution dependencies between agents (B must finish before C starts)
-- **Budget strategies:** quality (all Opus), balanced (Opus orchestrator + Sonnet workers), economy (all Sonnet)
+- **Budget strategies:** frugal (Sonnet orchestrator, Haiku workers, Sonnet report), balanced (Opus orchestrator + Sonnet workers), quality (all Opus)
 - **Status ping:** the daemon pushes a status summary to orchestrator agents every 150s (heartbeat `tick%150`), not every 5 minutes
 
 ### 22.14b YesLoop
@@ -243,8 +245,8 @@ The `/swarm` skill provides a structured protocol for multi-agent orchestration:
 Fire-and-forget autonomous task loop for single-agent scoped work. See [YesLoop](../yesloop.md) for full documentation and [YesLoop feature](yesloop.md) for the compact summary.
 
 - **Single agent, single worktree** — no inter-agent coordination overhead
-- **6-phase pipeline** — ANALYZE → PLAN → EXECUTE → VERIFY → REVIEW → FINISH, all autonomous
-- **6 defense-in-depth layers** for phase-completion guarantee (idle self-check, done-verify, done-guard, dead detection, hung detection, structured skill blocks)
+- **7-phase pipeline** — ANALYZE → PLAN → EXECUTE → VERIFY → REVIEW → DAEMON-VERIFY → FINISH, all autonomous
+- **7 defense-in-depth layers** for phase-completion guarantee (idle self-check, done-verify, done-guard, dead detection, stagnation monitor, structured skill blocks, claim verification)
 - **Scratchpad-driven** — brief at start, progress markers during execution, DONE report at end
 - **Differs from /swarm:** YesLoop is one agent in one worktree; /swarm dispatches multiple agents with DAG dependencies
 - **Differs from persistent-orchestrator:** YesLoop is a fresh spawn per task; persistent-orchestrator resumes existing sessions through sequential Implement → Review → Commit stages

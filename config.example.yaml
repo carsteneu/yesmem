@@ -278,3 +278,17 @@ secrets_sanitization:
 #   db: ~/.claude/yesmem/yesmem.db
 #   archive: ~/.claude/yesmem/archive
 #   claude_projects: ~/.claude/projects
+
+# --- Agents (spawned agent behavior) ---
+agents:
+  # Default backend for spawned agents: claude or opencode.
+  default_backend: claude
+
+  # Model applied to spawn_agent calls that pass no model (this
+  # installation's standard model, provider-qualified or bare).
+  # Empty = each backend's own CLI default (previous behavior).
+  default_model: ""
+
+  # Refuse spawn_agent calls whose model differs from default_model unless
+  # the caller passes model_override=true. Needs default_model to be set.
+  enforce_model: false

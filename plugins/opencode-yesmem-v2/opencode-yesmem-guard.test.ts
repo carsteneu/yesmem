@@ -45,6 +45,48 @@ const blocked = (result: HookResult) => {
   return String(result.error.message)
 }
 
+describe("session context", () => {
+  // index.ts registers the capture on the session hook, which fires for every session of the location. The
+  // session id is what keeps one session's turn out of another session's judgement (#128348).
+  test("each session's judgement reads its own conversation", async () => {
+    const daemon = await guardDaemon({ decision: "PASS" })
+    const project = await projectWithRules()
+    try {
+      await withSocket(daemon.socketPath, async () => {
+        const recorder = fakeContext(project)
+        await loadPlugin(recorder)
+
+        await recorder.fire("session.context", {
+          sessionID: "ses_a",
+          messages: [{ role: "user", content: [{ type: "text", text: "SESSION-A-REQUIREMENT" }] }],
+        })
+        await recorder.fire("session.context", {
+          sessionID: "ses_b",
+          messages: [{ role: "user", content: [{ type: "text", text: "SESSION-B-REQUIREMENT" }] }],
+        })
+
+        await recorder.fire("tool.execute.before", {
+          tool: "shell",
+          sessionID: "ses_a",
+          id: "call_a",
+          input: { command: "ls" },
+        })
+      })
+
+      const asked = daemon.hooked().filter((request) => request.method === "guard_check")
+      const byPurpose = (purpose: string) =>
+        String(asked.find((request) => request.params?.purpose === purpose)?.params.context || "")
+      for (const purpose of ["guard", "tools"]) {
+        expect(byPurpose(purpose)).toContain("SESSION-A-REQUIREMENT")
+        expect(byPurpose(purpose)).not.toContain("SESSION-B-REQUIREMENT")
+      }
+    } finally {
+      await daemon.close()
+      await rm(project, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("rule_guard", () => {
   test("rejects a write that the rule check blocks, in the project it runs in", async () => {
     const daemon = await guardDaemon({ decision: "BLOCK", violations: ["Rule 1: no direct commits to main"], enforceable: true })
@@ -57,16 +99,22 @@ describe("rule_guard", () => {
         const result = await recorder.fire("tool.execute.before", {
           tool: "write",
           sessionID: "ses_guard",
-          input: { filePath: "src/feature.ts", content: "x" },
+          input: { path: "src/feature.ts", content: "x" },
         })
 
         expect(blocked(result)).toContain("Rule 1: no direct commits to main")
       })
-      // The call is judged in this project: the daemon loads the rules from the cwd the plugin sends.
-      const params = daemon.hooked().find((request) => request.method === "guard_check")?.params
+      // The call is judged in this project: the daemon loads the rules from the cwd the plugin sends. Filtered by
+      // purpose because every call is asked twice now — the rule guard and the tools advisor.
+      const params = daemon
+        .hooked()
+        .find((request) => request.method === "guard_check" && request.params?.purpose === "guard")?.params
       expect(params?.cwd).toBe(project)
       expect(params?.purpose).toBe("guard")
-      expect(params?.tool_input).toEqual({ filePath: "src/feature.ts", content: "x" })
+      // The argv reaches the guard as the model wrote it: no plugin renames it any more. A live host strips the
+      // undeclared spellings before this hook runs at all, which is why the canonical key is the one to send
+      // here; that a decoy spelling cannot outvote it is rule_guard's own test.
+      expect(params?.tool_input).toEqual({ path: "src/feature.ts", content: "x" })
     } finally {
       await daemon.close()
       await rm(project, { recursive: true, force: true })
@@ -120,7 +168,7 @@ describe("rule_guard", () => {
 
         expect(result.failed).toBe(false)
       })
-      expect(daemon.hooked().filter((request) => request.method === "guard_check").length).toBe(1)
+      expect(daemon.hooked().filter((request) => request.method === "guard_check" && request.params?.purpose === "guard").length).toBe(1)
     } finally {
       await daemon.close()
       await rm(project, { recursive: true, force: true })
@@ -130,7 +178,8 @@ describe("rule_guard", () => {
   test("does not ask the guard about documentation targets", async () => {
     const daemon = await guardDaemon({ decision: "BLOCK", violations: ["Rule 1: should not fire here"], enforceable: true })
     const project = await projectWithRules()
-    const asked = () => daemon.hooked().filter((request) => request.method === "guard_check").length
+    const asked = () =>
+      daemon.hooked().filter((request) => request.method === "guard_check" && request.params?.purpose === "guard").length
     try {
       await withSocket(daemon.socketPath, async () => {
         const recorder = fakeContext(project)

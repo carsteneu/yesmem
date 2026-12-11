@@ -116,22 +116,16 @@ func (h *Handler) handleRemember(params map[string]any) Response {
 		CanonicalProject: canonicalProjectFor(project),
 	}
 
-	// Session ID: the caller's own session first — explicit param, then the
-	// per-call _session_id the MCP layer injects, then PID/cwd — and only then
-	// the global active session. activeSessionID is whichever session wrote
-	// last and, under opencode v2 where one `opencode serve --service` hosts
-	// every session, it routinely belongs to a different session than the caller.
+	// Session ID: the caller's own session only. A learning names the session that
+	// produced it, so an unproven caller stores none — a project-wide "latest"
+	// session would stamp the row with a session that did not write it, chosen by
+	// a project name the caller itself supplied.
 	if proven := h.provenSessionID(params, "session_id"); proven != "" {
 		l.SessionID = proven
 		// The emotional intensity is a session rating (extraction produces one
 		// per session) and remember() has no rating of its own — it inherits the
-		// one its session carries. Only a proven caller session may lend it: the
-		// fallbacks name whichever session wrote last, not the caller's.
+		// one its session carries. Only a proven caller session may lend it.
 		l.EmotionalIntensity = h.store.GetSessionMaxIntensity(proven)
-	} else if sid := h.resolveActiveSessionFallback(params); sid != "" {
-		l.SessionID = sid
-	} else if latest, err := h.store.GetLatestSessionID(project); err == nil && latest != "" {
-		l.SessionID = latest
 	}
 
 	// Parse optional V2 params
@@ -221,6 +215,13 @@ func (h *Handler) handleRemember(params map[string]any) Response {
 			}
 		}
 	}
+
+	// One form for both the comparison and the stored row: the storage layer adds
+	// the opencode spelling anyway, and a hash or a token comparison over the raw
+	// text would then describe a different string than the row holds — the exact
+	// hash would miss and the size guard in Phase 1 would reject the shorter text.
+	text = textutil.AnnotateToolParamNames(text)
+	l.Content = text
 
 	// Phase 0: exact content hash dedup (O(1), deterministic)
 	hash := textutil.ContentHash(text)

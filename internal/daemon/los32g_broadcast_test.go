@@ -23,9 +23,6 @@ func TestLos32gBroadcastStoresTheResolvedProjectPath(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "bc-sender"
-	h.activeSessionMu.Unlock()
 
 	if err := s.AgentCreate(storage.Agent{
 		ID: "agent-20261020-81", Project: "/srv/los32g/bcproj", Section: "bc",

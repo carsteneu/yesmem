@@ -453,10 +453,10 @@ func TestLos64aInstalledManifestWinsOverTheBundledClaim(t *testing.T) {
 
 // A cap the bundle added under a name an installation already uses: nothing vouches
 // for the bundle there, so the local body stays and the case is reported. Without
-// this, a new bundled cap would silently overwrite a same-named local cap. The
-// shipped manifest is used on purpose: its entry carries the bundle's own hash, and
-// that is no claim either, so the report must not pretend the bundle descends from a
-// body it was never cut from.
+// this, a new bundled cap would silently overwrite a same-named local cap. telegram's
+// entry is removed from the shipped manifest on purpose: since the expose cut that
+// entry names the body the previous release delivered, which IS a claim — dropping it
+// isolates the untracked case this test is about.
 func TestLos64aUntrackedCapDoesNotReplaceAnInstalledBody(t *testing.T) {
 	local := los64aOtherBody(t, "telegram", "a local cap carrying the same name", 12)
 	capsDir := t.TempDir()
@@ -466,7 +466,13 @@ func TestLos64aUntrackedCapDoesNotReplaceAnInstalledBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load bundled manifest: %v", err)
 	}
-	_, conflicts, err := installBundledCaps(capsDir, manifest)
+	var untracked capManifest
+	for _, entry := range manifest.Caps {
+		if entry.Name != "telegram" {
+			untracked.Caps = append(untracked.Caps, entry)
+		}
+	}
+	_, conflicts, err := installBundledCaps(capsDir, untracked)
 	if err != nil {
 		t.Fatalf("installBundledCaps: %v", err)
 	}

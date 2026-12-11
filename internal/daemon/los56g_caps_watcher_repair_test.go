@@ -34,7 +34,7 @@ func TestLos56gCapsDirWatcherImportsARepairedFileWithAnOlderMtime(t *testing.T) 
 	}
 
 	w := NewCapsDirWatcher()
-	if got := w.ScanChanged(watched); len(got) != 0 {
+	if got := w.ScanChanged(watched, false); len(got) != 0 {
 		t.Fatalf("the planted link was imported: %d cap(s)", len(got))
 	}
 
@@ -51,7 +51,7 @@ func TestLos56gCapsDirWatcherImportsARepairedFileWithAnOlderMtime(t *testing.T) 
 		t.Fatalf("set the mtime: %v", err)
 	}
 
-	got := w.ScanChanged(watched)
+	got := w.ScanChanged(watched, false)
 
 	if len(got) != 1 || got[0].Name != "los56g_repaired" {
 		t.Fatalf("the repaired file was not imported (%d cap(s)): a rejected read must not leave a mtime behind", len(got))

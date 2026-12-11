@@ -638,6 +638,17 @@ func (h *Handler) handleSetConfig(params map[string]any) Response {
 		return errorResponse(fmt.Sprintf("set config: %v", err))
 	}
 
+	// agents.default_model/enforce_model are read once at daemon start into
+	// Handler fields. A set_config that only persisted them would report a
+	// policy the running daemon does not enforce (fail-open after enabling
+	// enforcement at runtime), so the two fields follow the write.
+	switch normKey {
+	case "agents.default_model":
+		h.agentDefaultModel = fmt.Sprintf("%v", coerced)
+	case "agents.enforce_model":
+		h.agentEnforceModel, _ = coerced.(bool)
+	}
+
 	// Dual-write to proxy_state for keys the proxy reads at runtime.
 	// refreshConfigOverrides (internal/proxy/proxy.go) reads config_override:<key>
 	// directly from proxy_state — it does NOT go through handleGetConfig. A

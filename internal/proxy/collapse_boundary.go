@@ -80,6 +80,18 @@ func (b *collapseBoundaries) store(threadID string, cutoff int, anchor string) {
 	b.entries[threadID] = collapseBoundary{cutoff: cutoff, anchor: anchor}
 }
 
+// drop forgets the held boundary of a thread. The hold exists to keep a payload
+// region byte-stable, so a stage that rewrites bytes in that region takes its
+// argument with it: the next decision has to be taken fresh.
+func (b *collapseBoundaries) drop(threadID string) {
+	if threadID == "" {
+		return
+	}
+	b.mu.Lock()
+	delete(b.entries, threadID)
+	b.mu.Unlock()
+}
+
 // collapseAnchor identifies the message a boundary sits behind. A client that
 // rewrites history changes that message and the boundary is recomputed; an
 // append-only history leaves it untouched and the hold stands.
@@ -96,10 +108,34 @@ func collapseAnchor(messages []any, cutoff int) string {
 }
 
 // collapseCutoffFor returns the collapse cutoff for this request. On the
-// sawtooth path the decision is held per thread, because that path invalidates
-// the hold together with the frozen prefix. The legacy path recomputes it: it
-// has no such invalidation, so a hold would outlive every reason for it.
+// sawtooth path the decision is held per thread: recomputing it per request can
+// move the boundary even though the client history behind it did not change
+// (YM-411). The hold only ends with the thread itself — invalidating the frozen
+// prefix does not drop it, because a re-stub cycle is exactly where the drift
+// would otherwise move the boundary backwards. The legacy path recomputes the
+// value: it has no such hold, so there is nothing to keep in step.
 func (s *Server) collapseCutoffFor(threadID string, messages []any, contentBudget int, estimateFn TokenEstimateFunc) (int, bool) {
+	// A block that alone exceeds the budget is stubbed in place before the walk.
+	// The walk's only other answer is the oversized rule: cut everything before
+	// and including that block, which throws away history the budget covers.
+	// The budget lives here, and the collapse stage downstream only sees a
+	// cutoff index, so this seam is where the block can be reduced first.
+	stubbed := stubOversizedBlocks(messages, s.cfg.KeepRecent, contentBudget, estimateFn)
+	if stubbed > 0 {
+		// The hold only ever moves forward (it errs toward more collapse), so the
+		// boundary it recorded before the stub was there would come back and cut
+		// the block away anyway. The stub rewrote bytes the hold exists to keep
+		// stable, so the hold has nothing left to protect.
+		if s.collapseBoundaries != nil {
+			s.collapseBoundaries.drop(threadID)
+		}
+		if s.logger != nil {
+			// The stage rewrites payload bytes silently otherwise: every
+			// neighbouring stage logs, and a stub that fired here is what the next
+			// FINAL line shows as an unexplained drop.
+			s.logger.Printf("STUB-BLOB: stubbed %d oversized block(s) in place (thread=%s)", stubbed, journalToken(threadID))
+		}
+	}
 	recompute := func() int {
 		return CalcCollapseCutoff(messages, s.cfg.KeepRecent, contentBudget, estimateFn)
 	}

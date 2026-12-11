@@ -53,7 +53,9 @@ func (s *Store) createSchema() error {
 		tableCompactedBlocks,
 		tableProxyState,
 		tableConsolidationState,
+		tableSchemaBackfills,
 		tableDONEHolds,
+		tableDONEReworkResets,
 		tableLearningClusters,
 		tableKnowledgeGaps,
 		tableContradictions,
@@ -84,6 +86,7 @@ func (s *Store) createSchema() error {
 		tableReplPatternObservations,
 		tableScheduledJobs,
 		tableBashJobRuns,
+		tableCapUsage,
 	}
 	for _, ddl := range tables {
 		if _, err := s.db.Exec(ddl); err != nil {
@@ -115,6 +118,14 @@ func (s *Store) createSchema() error {
 	if err := ensureColumn(s.db, "plans", "items",
 		`ALTER TABLE plans ADD COLUMN items TEXT NOT NULL DEFAULT ''`); err != nil {
 		log.Printf("warn: plans.items not added: %v", err)
+	}
+
+	// A job's section ties it to the agents it spawns. Existing rows keep an
+	// empty value: the section only ever lived inside the prompt text, and
+	// deriving it from there would be a guess that breaks on the next reword.
+	if err := ensureColumn(s.db, "scheduled_jobs", "section",
+		`ALTER TABLE scheduled_jobs ADD COLUMN section TEXT NOT NULL DEFAULT ''`); err != nil {
+		log.Printf("warn: scheduled_jobs.section not added: %v", err)
 	}
 
 	for _, idx := range indices {
@@ -155,6 +166,9 @@ func (s *Store) createSchema() error {
 
 	// Backfill content hashes for existing learnings (v0.22)
 	s.backfillContentHashes()
+
+	// Name both tool parameter spellings in rows written before that existed.
+	s.backfillToolParamNames()
 
 	return nil
 }
@@ -1070,6 +1084,10 @@ var indices = []string{
 	// (2700 rows in production on 2026-10-16).
 	`CREATE INDEX IF NOT EXISTS idx_agent_messages_target ON agent_messages(target)`,
 	`CREATE INDEX IF NOT EXISTS idx_agent_messages_sender ON agent_messages(sender)`,
+	// The "is this cap still alive" question is a window query per cap name;
+	// the prune compares started_at across all names.
+	indexCapUsageName,
+	`CREATE INDEX IF NOT EXISTS idx_cap_usage_started ON cap_usage(started_at)`,
 }
 
 const tableClaudeMdState = `CREATE TABLE IF NOT EXISTS claudemd_state (
@@ -1107,6 +1125,15 @@ const tableConsolidationState = `CREATE TABLE IF NOT EXISTS consolidation_state 
 	key              TEXT PRIMARY KEY,
 	last_learning_id INTEGER NOT NULL,
 	completed_at     TEXT NOT NULL
+)`
+
+// tableSchemaBackfills marks one-shot data migrations as applied. The migrations
+// slice is plain SQL and cannot express a per-row rewrite, so those run from
+// createSchema — which runs at every Open, including the PreToolUse hook path.
+// Without the marker such a rewrite would rescan the whole table on every call.
+const tableSchemaBackfills = `CREATE TABLE IF NOT EXISTS schema_backfills (
+	name       TEXT PRIMARY KEY,
+	applied_at TEXT NOT NULL
 )`
 
 const tableKnowledgeGaps = `CREATE TABLE IF NOT EXISTS knowledge_gaps (
@@ -1302,6 +1329,7 @@ const tableScheduledJobs = `CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	interval_seconds INTEGER NOT NULL DEFAULT 0,
 	model        TEXT NOT NULL DEFAULT '',
 	backend      TEXT NOT NULL DEFAULT '',
+	section      TEXT NOT NULL DEFAULT '',
 	last_run     DATETIME,
 	created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
 )`

@@ -87,7 +87,7 @@ CREATE TABLE cap_my_cap__hits (
 - `kind: tool` + `runtime: bash` REQUIRES `schema:` — no derivation possible from bash. Use `schema: {"type":"object"}` for no-arg bash tools.
 - `kind: handler` MUST NOT have a `schema:` field — handlers aren't called with structured args.
 - `schema:` must be single-line JSON. Multi-line YAML schemas are not supported in v1.1.
-- `scope: project` + `sandbox: none` → parser error. Project-scoped caps must use `standard` or `strict` (or omit).
+- `scope: project` + `sandbox: none` → parser error while `caps.enforce_project_sandbox` is on (off by default). With it off the combination parses, but an unsandboxed project cap is a deliberate decision: prefer `standard` or `strict`.
 - Cap-store table names use `cap_<capname>__<tablename>` prefix; daemon adds the prefix automatically when you call `cap_store({capability, table})`.
 
 ## save_cap real shape (Cap-Spec v1.1)
@@ -106,7 +106,8 @@ await mcp__yesmem__save_cap({
   tags: 'web,fetch',
   tested: true,
   test_date: '2026-05-01',
-  auto_active: false
+  auto_active: false,
+  scope: 'user'              // project-independent; omit it to edit the cap that already exists
 });
 ```
 
@@ -240,11 +241,15 @@ await mcp__yesmem__save_cap({
   tags: 'web,fetch',
   tested: true,
   test_date: '2026-05-01',
-  auto_active: false
+  auto_active: false,
+  scope: 'user',   // omit -> an existing cap is edited where it lives; a new name needs a project
+  // expose: 'tool'  -> publish it as an MCP tool in the yesmem_caps server
 });
 ```
 
-Re-saving with same name auto-supersedes the old row, bumps version. Returns `{id, name, superseded, version}`.
+Re-saving with same name auto-supersedes the old row, bumps version. Returns `{id, name, project?, superseded, version}`.
+
+**Naming and scope traps (since 25.11.2026):** a *new* cap may not carry a generic name (`deploy`, `test`, `run`, `check`, `build`, `sync`, `update`, `ping`, `probe`, `tool`, `helper`, `script`, `main`, `exec`, `execute`, `start`, `stop`, `status`, `install`, `setup`, `fetch`, `search`, `list`, `get`, `save`, `load`, `cleanup`); the error names `<project-basename>_<name>`. Re-saving an existing cap keeps its name, and a CAP.md the installer imports is exempt. Omitting the scope edits the cap that already exists (the caller's own project row, otherwise the project-independent one); `scope: 'user'` forces the project-independent row, and an explicit `project` writes a deliberate project copy that shadows it. Check the returned `project` field.
 
 **Inline-body trap**: if the `scripts` JSON exceeds ~10 KB AS A LITERAL TOOL ARGUMENT, the daemon may store the literal string `"PLACEHOLDER"` instead of your body. Build the JSON in a REPL variable first, then pass via `await mcp__yesmem__save_cap({scripts})`. Never paste a 10 KB+ scripts string into a top-level tool_use call. See `gotchas.md` "save_cap PLACEHOLDER bug".
 
@@ -286,7 +291,7 @@ This contradicts a previous note in the skill ("no manual save_cap needed for bu
 
 ## Sandbox
 
-Sandbox is per-script in v1.1 (`sandbox: none|standard|strict` in script metadata). Resolution order: per-script > scheduled-job profile > daemon default. `scope: project` rejects `sandbox: none`. See cap-spec/spec.md and `internal/capfile/parse.go:120-145` for the guard.
+Sandbox is per-script in v1.1 (`sandbox: none|standard|strict` in script metadata). Resolution order: per-script > scheduled-job profile > daemon default. `scope: project` + `sandbox: none` is rejected only while `caps.enforce_project_sandbox` is on (config.yaml; off by default). See cap-spec/spec.md and `internal/capfile/parse.go` (`ParseWithOptions`) for the guard.
 
 ## Auto-correct loop (handler caps run by scheduler)
 

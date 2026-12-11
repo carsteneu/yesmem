@@ -302,11 +302,11 @@ where: 'name = ?', args: JSON.stringify([userInput])
 
 **Symptom**: Save fails or activate fails with `script "X": sandbox=none not allowed on scope=project caps (use scope=user)`.
 
-**Root cause**: `internal/capfile/parse.go:128-138` enforces this guard — project-scoped caps cannot bypass sandbox.
+**Root cause**: the guard in `internal/capfile/parse.go` (`ParseWithOptions`) and in `save_cap` (`validateScriptSandboxForScope`) applies only while `caps.enforce_project_sandbox` is on in config.yaml. It is **off by default**; with it off the combination is stored and the cap runs unsandboxed on the host.
 
-**Fix**: Either move scope to `user` (cap available globally) or use `sandbox: standard` / `sandbox: strict` (or omit; default is standard).
+**Fix**: Either move scope to `user` (cap available globally) or use `sandbox: standard` / `sandbox: strict` (or omit; default is standard). If the operator wants the old strictness back, set `caps.enforce_project_sandbox: true` and restart the daemon.
 
-**Stage-1**: source: `internal/capfile/parse.go:120-145`, commit `b5481cf`.
+**Stage-1**: source: `internal/capfile/parse.go`, `internal/daemon/handler_caps_helpers.go`, decision of 2026-11-27.
 
 ---
 

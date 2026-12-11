@@ -87,7 +87,7 @@ func TestLos26a_EstimateCalibratesDeltaBranch(t *testing.T) {
 	s.sawtoothTrigger.estimateFactor[los26aThread] = 1.4
 
 	msgs := buildLargeMessages(20)
-	s.sawtoothTrigger.UpdateAfterResponse(los26aThread, 500000, 10)
+	s.sawtoothTrigger.UpdateAfterResponse(los26aThread, 500000, 10, false)
 
 	delta := s.countMessageTokens(msgs[10:])
 	want := 500000 + int(float64(delta)*1.4)
@@ -174,14 +174,14 @@ func TestLos26a_CalibrationDerivedFromApiResponse(t *testing.T) {
 	st := NewSawtoothTrigger(24*time.Hour, 700000, 400000)
 
 	st.SetSentEstimate(los26aThread, 700000)
-	st.UpdateAfterResponse(los26aThread, 965000, 40) // live: estimate 704k, actual 974k
+	st.UpdateAfterResponse(los26aThread, 965000, 40, false) // live: estimate 704k, actual 974k
 
 	if got := st.applyEstimateFactor(los26aThread, 100000); got < 137000 || got > 139000 {
 		t.Fatalf("applyEstimateFactor(100000) = %d, want about 138000 (965000/700000)", got)
 	}
 
 	// A response without a pending estimate must not move the factor.
-	st.UpdateAfterResponse(los26aThread, 100000, 41)
+	st.UpdateAfterResponse(los26aThread, 100000, 41, false)
 	if got := st.estimateFactorFor(los26aThread); got < 1.37 || got > 1.39 {
 		t.Fatalf("factor moved to %.3f although no sent estimate was pending", got)
 	}
@@ -189,7 +189,7 @@ func TestLos26a_CalibrationDerivedFromApiResponse(t *testing.T) {
 	// Out-of-band samples are not measurements of our counting error and must be
 	// rejected instead of clamped: the factor stays where it was.
 	st.SetSentEstimate(los26aThread, 1000)
-	st.UpdateAfterResponse(los26aThread, 5000000, 42)
+	st.UpdateAfterResponse(los26aThread, 5000000, 42, false)
 	if got := st.estimateFactorFor(los26aThread); got < 1.37 || got > 1.39 {
 		t.Fatalf("factor = %.3f after an out-of-band sample, want the unchanged 1.38", got)
 	}
@@ -198,7 +198,7 @@ func TestLos26a_CalibrationDerivedFromApiResponse(t *testing.T) {
 	// not be consumed by the next response.
 	st.SetSentEstimate(los26aThread, 700000)
 	st.ClearSentEstimate(los26aThread)
-	st.UpdateAfterResponse(los26aThread, 100000, 43)
+	st.UpdateAfterResponse(los26aThread, 100000, 43, false)
 	if got := st.estimateFactorFor(los26aThread); got < 1.37 || got > 1.39 {
 		t.Fatalf("factor = %.3f after a stale sample was consumed, want the unchanged 1.38", got)
 	}
@@ -213,7 +213,7 @@ func TestLos26a_CalibrationPersists(t *testing.T) {
 	st.SetLoadFunc(func(key string) (string, bool) { return saved, saved != "" })
 
 	st.SetSentEstimate(los26aThread, 700000)
-	st.UpdateAfterResponse(los26aThread, 965000, 40)
+	st.UpdateAfterResponse(los26aThread, 965000, 40, false)
 	if saved == "" {
 		t.Fatal("no state persisted after the response")
 	}

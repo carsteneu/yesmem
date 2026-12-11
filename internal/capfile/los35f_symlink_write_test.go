@@ -204,7 +204,7 @@ func TestLos35fHelpersRefuseAFifoWithoutBlocking(t *testing.T) {
 // file must not turn the export or the install into an allocation of any size.
 func TestLos35fReadNoFollowRefusesAnOversizedFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "CAP.md")
-	if err := os.WriteFile(path, make([]byte, maxCapFileSize+1), 0o600); err != nil {
+	if err := os.WriteFile(path, make([]byte, MaxCapFileSize+1), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 

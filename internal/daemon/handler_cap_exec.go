@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,16 +20,21 @@ import (
 	"github.com/carsteneu/yesmem/internal/models"
 	"github.com/carsteneu/yesmem/internal/proxy"
 	"github.com/carsteneu/yesmem/internal/repo"
+	"github.com/carsteneu/yesmem/internal/storage"
 )
 
-func (h *Handler) handleExecuteCap(params map[string]any) Response {
+func (h *Handler) handleExecuteCap(params map[string]any) (resp Response) {
 	name := stringOr(params, "name", "")
-	if name == "" {
-		return errorResponse("name required")
-	}
 	fn := stringOr(params, "fn", "")
 	argsJSON := stringOr(params, "args", "{}")
 	sessionID := stringOr(params, "_session_id", "")
+
+	start := time.Now()
+	defer func() { h.logCapUsage(name, fn, sessionID, argsJSON, start, resp) }()
+
+	if name == "" {
+		return errorResponse("name required")
+	}
 
 	meta, project, err := h.loadCapMeta(name, h.capCallerProject(params))
 	if err != nil {
@@ -35,6 +42,31 @@ func (h *Handler) handleExecuteCap(params map[string]any) Response {
 	}
 
 	return h.fireCapHandler(meta, project, fn, argsJSON, sessionID)
+}
+
+// logCapUsage records the call after the fact. Whether a cap is still alive was
+// only guessable from logs, which left a cleanup of dead caps without evidence.
+func (h *Handler) logCapUsage(name, fn, sessionID, argsJSON string, start time.Time, resp Response) {
+	if h.store == nil {
+		return
+	}
+	sum := sha256.Sum256([]byte(argsJSON))
+	err := h.store.LogCapUsage(storage.CapUsageEntry{
+		CapName:   name,
+		Fn:        fn,
+		SessionID: sessionID,
+		StartedAt: start,
+		Duration:  time.Since(start),
+		OK:        resp.Error == "",
+		Error:     resp.Error,
+		ArgsHash:  hex.EncodeToString(sum[:]),
+		ArgsLen:   len(argsJSON),
+	})
+	// A telemetry write must never turn a working cap call into a failure, and a
+	// silent one leaves the table empty with nothing to explain it.
+	if err != nil {
+		log.Printf("[cap-usage] log %s: %v", name, err)
+	}
 }
 
 // capCallerProject answers which project a cap call stands in. An explicit
@@ -91,6 +123,12 @@ func capProjectMatches(rowProject, callerProject string) bool {
 //
 // The binding travels with the returned project because the sandbox lock on the
 // execution path keys on it (YM-334 Befund 6, YM-353).
+// errCapNotFound is the answer to "no row of that name is reachable". It is a
+// sentinel because a caller has to tell it from a failed read: a save that reads
+// a store error as "the name is new" writes a row next to the one it meant to
+// edit.
+var errCapNotFound = errors.New("not found")
+
 func (h *Handler) loadCapMeta(name, project string) (CapMeta, string, error) {
 	row, meta, err := h.capRowFor(name, project)
 	if err != nil {
@@ -146,7 +184,7 @@ func (h *Handler) capRowFor(name, project string) (models.Learning, CapMeta, err
 	if globalRow != nil {
 		return *globalRow, *globalMeta, nil
 	}
-	return models.Learning{}, CapMeta{}, fmt.Errorf("not found")
+	return models.Learning{}, CapMeta{}, errCapNotFound
 }
 
 func (h *Handler) fireCapHandler(meta CapMeta, project, fn, argsJSON, sessionID string) Response {

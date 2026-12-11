@@ -42,7 +42,7 @@ Builds a persistent identity profile from session history.
 Auto-generated ~500 token profile of the user — background, expertise, working style, values, how they collaborate with Claude. Synthesized from `preference`, `explicit_teaching`, `pattern`, and `relationship` learnings plus expertise traits.
 
 - **Function:** `synthesizeUserProfile()` in `internal/daemon/persona.go`
-- **Schedule:** Runs after `synthesizePersonaDirective()` in the extraction flow. 72h time guard prevents excessive re-synthesis (persona.go:331: `72*time.Hour`). Hash check over input data skips when nothing changed.
+- **Schedule:** Runs after `synthesizePersonaDirective()` in the extraction flow. 72h time guard prevents excessive re-synthesis (persona.go:360: `72*time.Hour`). Hash check over input data skips when nothing changed.
 - **Storage:** Reuses `persona_directives` table with `user_id = 'user_profile'` — no separate schema
 - **LLM:** Quality model (Sonnet/Opus), ~500 tokens output, German, third person
 - **Injection:** In briefing after Awakening Narrative, before Persona Directive — every new instance immediately knows who the user is
@@ -170,7 +170,7 @@ Erkennt wiederkehrende Muster in Learning-Clustern — das "Gefühl" dass ein Ar
 
 | Schritt | Was | Kosten |
 |---|---|---|
-| **Vorfilter** | Cluster mit ≥3 Learnings, ≥2 Sessions, AvgRecency < 14 Tage | Zero |
+| **Vorfilter** | Cluster mit ≥3 Learnings, AvgRecency < 14 Tage (die Session-Zahl wird nur angezeigt, nicht gefiltert) | Zero |
 | **Interpretation** | Haiku bewertet Kandidaten: Architektur-Problem oder normales Feature-Cluster? | ~$0.01/Kandidat |
 | **Fallback** | Template-Alert wenn kein LLM-Budget | Zero |
 

@@ -5,6 +5,7 @@ version: 3
 tags: [web, chrome, playwright, screenshot]
 scope: user
 tested: true
+expose: tool
 ---
 
 ## Purpose

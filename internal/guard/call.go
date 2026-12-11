@@ -135,10 +135,14 @@ var thinkingCapableHosts = map[string]bool{
 	"api.z.ai":         true,
 }
 
-func cacheKey(rules, subject, tool, model, purpose string) string {
+func cacheKey(rules, subject, tool, model, purpose, session string) string {
 	sum := sha256.New()
-	for _, part := range []string{rules, subject, tool, model, purpose} {
+	// A separator per part: the parts are caller-supplied strings of arbitrary length, and concatenating them
+	// raw lets the boundary between two of them move (purpose "guard" + session "X" against purpose "guardX"
+	// and no session). The digest is in-memory only, so the format is free to be the honest one.
+	for _, part := range []string{rules, subject, tool, model, purpose, session} {
 		sum.Write([]byte(part))
+		sum.Write([]byte{0})
 	}
 	return hex.EncodeToString(sum.Sum(nil))[:16]
 }
@@ -149,8 +153,13 @@ func callModel(res *guardmodel.Resolution, model string, req Request, rules stri
 	tool := canonicalTool(req.Tool)
 	text := subjectText(req)
 	// The model and the purpose are part of the key: a resolution change must not hand out the old model's
-	// verdict, and the two questions of the RPC must not answer each other.
-	key := cacheKey(rules, text, tool, model, req.Purpose)
+	// verdict, and the two questions of the RPC must not answer each other. The session is part of it too, but
+	// it is the second fence, not the first: what makes a verdict session-dependent reaches this function in
+	// `subjectText` (the context), and the per-session gates in checkGuard (deletion, deploy) return before the
+	// model is asked. The session in the key keeps a call that arrives without a context from inheriting a
+	// verdict that was judged with another session's, and it keeps a session-dependent input from silently
+	// sharing an entry if one is ever added.
+	key := cacheKey(rules, text, tool, model, req.Purpose, req.SessionID)
 
 	cacheMu.RLock()
 	entry, ok := cache[key]
@@ -225,7 +234,7 @@ func callModel(res *guardmodel.Resolution, model string, req Request, rules stri
 				Model:    model,
 			}, resp.StatusCode
 		}
-		decision, parsed := parseAnswer(res, io.LimitReader(resp.Body, maxAnswerBytes))
+		decision, parsed := parseAnswer(res, req.Purpose, io.LimitReader(resp.Body, maxAnswerBytes))
 		resp.Body.Close()
 		decision.Model = model
 		if parsed {
@@ -302,9 +311,10 @@ func hostOnly(rawURL string) string {
 	return parsed.Host
 }
 
-// parseAnswer reads the decision out of either response shape. parsed is false when the answer carried no
-// JSON decision at all, which is PASS with a reason rather than a judgement.
-func parseAnswer(res *guardmodel.Resolution, body io.Reader) (Decision, bool) {
+// parseAnswer reads the decision out of either response shape and keeps it inside the decision set of the
+// question that was asked. parsed is false when the answer carried no JSON decision at all, which is PASS
+// with a reason rather than a judgement.
+func parseAnswer(res *guardmodel.Resolution, purpose string, body io.Reader) (Decision, bool) {
 	var content string
 	if res.APIType == guardmodel.APITypeAnthropic {
 		var payload struct {
@@ -334,7 +344,15 @@ func parseAnswer(res *guardmodel.Resolution, body io.Reader) (Decision, bool) {
 	if json.Unmarshal([]byte(content), &decision) != nil {
 		return Decision{Decision: "PASS", Detail: "answer is not JSON"}, false
 	}
-	return normalizeDecision(decision), true
+	return normalizeFor(purpose, decision), true
+}
+
+// normalizeFor dispatch: the two older questions share one answer shape, the tools question has its own.
+func normalizeFor(purpose string, d Decision) Decision {
+	if purpose == PurposeTools {
+		return normalizeToolsDecision(d)
+	}
+	return normalizeDecision(d)
 }
 
 // normalizeDecision keeps the answer inside the decision set. The prompt embeds RULES.md, so the answer is
@@ -371,6 +389,10 @@ func subjectText(req Request) string {
 	if req.Purpose == PurposeNudge {
 		return req.Context
 	}
+	if req.Purpose == PurposeTools {
+		// The tools question has its own non-call parts: capabilities, plan, then the call.
+		return buildToolsSubject(req)
+	}
 	text := describe(req)
 	if strings.TrimSpace(req.Context) == "" {
 		return text
@@ -384,6 +406,11 @@ func prompts(req Request, rules, subject string) (string, string) {
 	if req.Purpose == PurposeNudge {
 		return "You match a user message against a skill catalog. Output ONLY valid JSON. Do not reason, " +
 			"explain, or think. No explanation.", buildNudgePrompt(rules, subject)
+	}
+	if req.Purpose == PurposeTools {
+		// Instruction, catalogue and answer shape are one constant: the cacheable prefix, ahead of every
+		// call-specific part.
+		return toolsSystemPrompt, subject
 	}
 	return "You analyze a proposed tool call against rules. Output ONLY valid JSON. Do not reason, " +
 		"explain, or think. No explanation.", buildGuardPrompt(rules, subject, canonicalTool(req.Tool))

@@ -184,7 +184,8 @@ func (s *Server) forwardWithAnnotation(w http.ResponseWriter, origReq *http.Requ
 			// streaming path feeds TotalInputTokens into the same calibration sample.
 			totalInputTokens := jsonResp.Usage.InputTokens + jsonResp.Usage.CacheReadInputTokens + jsonResp.Usage.CacheCreationInputTokens
 			if s.cfg.SawtoothEnabled && threadID != "" && s.sawtoothTrigger != nil {
-				s.sawtoothTrigger.UpdateAfterResponse(threadID, totalInputTokens, msgCount)
+				sent := sentMessageCount(body, msgCount)
+				s.sawtoothTrigger.UpdateAfterResponse(threadID, totalInputTokens, sent, sent != msgCount)
 			}
 			// Report token usage to daemon for agent budget tracking
 			if threadID != "" {
@@ -343,7 +344,13 @@ func (s *Server) forwardWithAnnotation(w http.ResponseWriter, origReq *http.Requ
 
 		// Sawtooth: track actual tokens for trigger decisions
 		if s.cfg.SawtoothEnabled && threadID != "" {
-			s.sawtoothTrigger.UpdateAfterResponse(threadID, usage.TotalInputTokens(), msgCount)
+			// The pair must describe what went upstream: when the payload carries
+			// fewer messages than the client sent, the prefix was substituted by
+			// stubs and the measured total counts those stubs, not the history they
+			// stand for. Recording the client's count next to it makes the next
+			// estimate too small by the whole archived part.
+			sent := sentMessageCount(body, msgCount)
+			s.sawtoothTrigger.UpdateAfterResponse(threadID, usage.TotalInputTokens(), sent, sent != msgCount)
 		}
 
 		// Report token usage to daemon for agent budget tracking

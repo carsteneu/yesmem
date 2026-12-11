@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carsteneu/yesmem/internal/verify"
 )
 
 // A report is the input; without one the command would verify nothing and read as a
@@ -205,8 +207,11 @@ func TestVerifyClaimsBudgetMustBePositive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("clientDeadline: %v", err)
 	}
-	if deadline != 3*time.Minute {
-		t.Errorf("deadline = %s, want the budget plus a minute", deadline)
+	// A caller that names its budget still waits for the single slot before its run
+	// starts, and the daemon may make it wait max_wait. Anything shorter would report
+	// a timeout while the verifier is working and keep the slot taken.
+	if want := 2*time.Minute + verify.MaxWaitGuess + time.Minute; deadline != want {
+		t.Errorf("deadline = %s, want the budget, the slot wait and a minute", deadline)
 	}
 }
 

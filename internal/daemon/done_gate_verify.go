@@ -88,6 +88,10 @@ type doneGateVerifyState struct {
 	BlockedRounds int
 	RoundNotes    []string
 	Escalated     bool
+	// ProfileMissingRounds counts the blocks whose cause was a language profile
+	// gap, on its own scale: that block is not the report's mistake, and charging
+	// it to BlockedRounds would escalate an agent away from a task it can finish.
+	ProfileMissingRounds int
 	// The parts of the key are kept beside the digest, because a block has to
 	// name what moved: a bare key mismatch would tell the reader that the verdict
 	// no longer applies without telling which fact changed.
@@ -121,10 +125,6 @@ type doneGateVerifyState struct {
 	// instead of the stored state keeps a verdict that cannot be reused (a wrong
 	// rule set, a refusal) from re-counting a round on every tick.
 	DecisionSig string
-	// PayloadWithheld says the delivery check kept the DONE payload back. It travels
-	// with the state so a release can ask for that message again: the verdict is in,
-	// but the handoff itself never arrived.
-	PayloadWithheld bool
 	// RecordedAt orders the verdict registry, which is bounded: the oldest
 	// judgement is the one that may be dropped when the store is full.
 	RecordedAt int64
@@ -136,6 +136,19 @@ type doneGateVerifyState struct {
 const (
 	doneVerifyMaxDeliveries = 3
 	doneVerifyEscalateAfter = 3
+
+	// doneVerifyKindProfileMissing is the verifier's class for a report whose
+	// changed files no language profile covers. It is spelled as a constant here
+	// so the gate and the verifier cannot drift apart; a test checks the value
+	// against verify.ClassProfileMissing.
+	doneVerifyKindProfileMissing = "profile_missing"
+
+	// profileMissingEscalateAfter bounds the language-profile case on its own.
+	// The agent made no mistake, so it must not spend the three rounds a wrong
+	// report earns; but the ladder it walks (init, a written profile, the
+	// orchestrator's question) has exactly three stages, and after all three the
+	// gate has nothing new to ask. Same number, different reason.
+	profileMissingEscalateAfter = 3
 )
 
 var (
@@ -249,11 +262,21 @@ func endVerifyRun(key string) {
 	doneGateVerifyStatesMu.Unlock()
 }
 
-// doneVerifyRunCeiling is the longest a pre-check can claim to be running: the
-// configured budget plus a minute, and never less than the verifier's default.
-// A mark older than that belongs to a run that will never report.
+// doneVerifyRunCeiling is the longest a pre-check can claim to be running. The mark
+// is set before the run waits for the single slot, so it covers both halves: the
+// longest wait plus the longest run the gate can allow, and a minute of margin. A
+// mark older than that belongs to a run that will never report.
+//
+// The longest run is the ceiling a repository may reach, not the configured default:
+// a project that declares more time runs longer, and a mark that expired mid-run
+// would read as "nothing is running" — the tick would start a second run against the
+// same slot, or block the agent for a report still being verified.
 func (h *Handler) doneVerifyRunCeiling() time.Duration {
-	ceiling := h.doneVerifyBudget() + time.Minute
+	run := h.doneVerifyMaxBudget()
+	if budget := h.doneVerifyBudget(); budget > run {
+		run = budget
+	}
+	ceiling := h.doneVerifyMaxWait() + run + time.Minute
 	if ceiling < 10*time.Minute {
 		ceiling = 10 * time.Minute
 	}
@@ -320,12 +343,34 @@ func (h *Handler) pruneDoneGateVerifyStates(agents []storage.Agent) {
 	for i := range agents {
 		live[agents[i].ID] = struct{}{}
 	}
+	// The rework bindings live in the store, so their prune is a database pass: it
+	// runs before the state mutex, which the other writers hold only for the map. A
+	// binding without a row is a leftover — the id is never reused, and the table
+	// would otherwise keep one row per rework forever.
+	var stale []string
+	if h.store != nil {
+		bindings, err := h.store.DONEReworkResets()
+		if err != nil {
+			// Swallowed errors would let the table grow unnoticed; it is the only
+			// delete path for a binding whose row is gone.
+			log.Printf("[done-verify] reading the rework bindings for the prune failed: %v",
+				safeAgentText(err.Error()))
+		}
+		for _, binding := range bindings {
+			if _, ok := live[binding.AgentID]; !ok {
+				stale = append(stale, binding.AgentID)
+			}
+		}
+	}
 	doneGateVerifyStatesMu.Lock()
-	defer doneGateVerifyStatesMu.Unlock()
 	for id := range doneGateVerifyStates {
 		if _, ok := live[id]; !ok {
 			delete(doneGateVerifyStates, id)
 		}
+	}
+	doneGateVerifyStatesMu.Unlock()
+	for _, id := range stale {
+		h.forgetDONEReworkReset(id)
 	}
 }
 
@@ -559,20 +604,74 @@ func carriedRounds(previous *doneGateVerifyState) (int, []string) {
 
 // countBlockedRound records one more blocked round on a state whose kind and reason
 // are already set, and escalates when the attempt has had its third.
+//
+// A language profile gap counts on its own scale: the report is not wrong, so the
+// agent keeps its three correction rounds even after several profile gaps, and the
+// gap itself is bounded by profileMissingEscalateAfter.
 func countBlockedRound(state *doneGateVerifyState, previous *doneGateVerifyState) {
 	state.BlockedRounds, state.RoundNotes = carriedRounds(previous)
-	state.BlockedRounds++
+	state.ProfileMissingRounds = carriedProfileMissingRounds(previous)
 	state.RoundNotes = append(append([]string(nil), state.RoundNotes...), roundNote(state))
+	if state.Kind == doneVerifyKindProfileMissing {
+		state.ProfileMissingRounds++
+		if state.ProfileMissingRounds >= profileMissingEscalateAfter {
+			state.Escalated = true
+		}
+		return
+	}
+	state.BlockedRounds++
 	if state.BlockedRounds >= doneVerifyEscalateAfter {
 		state.Escalated = true
 	}
+}
+
+// carriedProfileMissingRounds is carriedRounds for the profile counter: it belongs
+// to the attempt too, because a corrected report is the same attempt.
+func carriedProfileMissingRounds(previous *doneGateVerifyState) int {
+	if previous == nil {
+		return 0
+	}
+	return previous.ProfileMissingRounds
+}
+
+// roundsOf is the counter that applies to a block: the correction rounds for a
+// wrong report, the profile rounds for a missing language entry. Both are bounded,
+// both show a reader how far the attempt got, and the marker has to name the one
+// that ran — "Runde 0/3" after two profile gaps says the agent never tried.
+// escalateOpenQuestion is what the orchestrator has to answer once the attempt is
+// escalated. A profile gap has its own question — the command of a suite nobody
+// could derive — and asking the generic one would bury it.
+func escalateOpenQuestion(state *doneGateVerifyState) string {
+	if state.Kind == doneVerifyKindProfileMissing {
+		used, limit := roundsOf(state)
+		return fmt.Sprintf("Open question: no language profile covers the changed files, and neither "+
+			"`yesmem verify-claims --init` nor a written profile proved green (%d of %d stages used). "+
+			"Which command runs this project's suite, or is the language out of scope?",
+			used, limit)
+	}
+	return "Open question: is this an agent fault, an environment gap, or a task the report cannot satisfy? Nothing was discarded; the next decision is yours."
+}
+
+func roundsOf(state *doneGateVerifyState) (used, limit int) {
+	if state.Kind == doneVerifyKindProfileMissing {
+		return state.ProfileMissingRounds, profileMissingEscalateAfter
+	}
+	return state.BlockedRounds, doneVerifyEscalateAfter
+}
+
+// roundsUsed is roundsOf's count alone, for the lines that only report how far the
+// attempt got: a profile escalation is three rounds of its own, and printing the
+// correction counter there would say "0 blocked rounds".
+func roundsUsed(state *doneGateVerifyState) int {
+	used, _ := roundsOf(state)
+	return used
 }
 
 // escalateBlockedReport is the announcement three blocked rounds earn: the agent
 // stays held and is told to wait, and the orchestrator gets the rounds, the class and
 // the question the gate cannot answer. Nothing is discarded and nothing runs.
 func (h *Handler) escalateBlockedReport(agent storage.Agent, state *doneGateVerifyState) {
-	log.Printf("[done-verify] agent %s (%s) ESCALATED after %d blocked rounds", safeAgentText(agent.ID), safeAgentText(agent.Section), state.BlockedRounds)
+	log.Printf("[done-verify] agent %s (%s) ESCALATED after %d blocked rounds", safeAgentText(agent.ID), safeAgentText(agent.Section), roundsUsed(state))
 	h.pauseAgent(agent.ID, fmt.Sprintf(
 		"DONE-VERIFY-BLOCKED (%s, escalated): %d blocked rounds on the same attempt; the orchestrator decides, the agent waits",
 		safeAgentText(state.Kind), state.BlockedRounds))
@@ -600,12 +699,8 @@ func verifyHoldMessage(agent storage.Agent, state *doneGateVerifyState) string {
 		}
 		return doneVerifyBlockedMessage(agent, state)
 	case doneVerifyAccepted:
-		if state.PayloadWithheld {
-			// The release that was never told is the release that has to ask for the
-			// payload again: "you are finished" here would drop a handoff the verdict
-			// just made deliverable.
-			return doneVerifyResendPayloadPrompt
-		}
+		// The release is the same message whether the tick or the delivery path
+		// brought it: the payload is always delivered, so there is nothing to ask for.
 		return doneVerifyReleasedPrompt
 	}
 	return doneVerifyFrozenPrompt
@@ -710,16 +805,14 @@ func digestText(text string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// gateDoneVerify decides a compliant DONE claim from the verdict the pre-check
-// already reached.
+// gateDoneVerify decides a compliant DONE claim from the verdict for the state in front of it.
 //
 // It returns false when the claim is not in scope (no DONE claim, fewer than six
 // completed phases, nothing to check the report against), so the caller keeps its
-// previous behaviour. Everything else is handled here, and none of it runs a
-// verification: the expensive run belongs to verify_claims, whose judgement this
-// gate reads. A fresh accepted verdict releases the agent, a fresh blocked one
-// keeps it with the findings, and an absent or stale one is a defect: the report
-// was promoted to DONE before it was checked.
+// previous behaviour. Everything else is handled here: a fresh accepted verdict releases the agent, a
+// fresh blocked one keeps it with the findings, and a missing or stale verdict makes the gate run the
+// check itself (done_gate_selfrun.go) — the report was promoted to DONE before it was checked, and the
+// question is what the check says about it, not whether the agent remembered to ask.
 func (h *Handler) gateDoneVerify(agent storage.Agent, content string) bool {
 	if !h.doneVerifyEnabled() {
 		return false
@@ -736,11 +829,24 @@ func (h *Handler) gateDoneVerify(agent storage.Agent, content string) bool {
 	}
 
 	report, readErr := h.verifyReport(agent)
+	// A report a rework instruction superseded is not the gate's business. Its DONE
+	// belongs to an attempt the orchestrator closed, and judging it again would block
+	// and count the work that instruction asked for (Learning #130204). The first
+	// report that differs is a new attempt: the binding is dropped and the claim is
+	// judged exactly as before.
+	binding, bound := h.doneReworkBinding(agent.ID)
+	reportDigest, hasText := verifyReportDigest(report)
+	if readErr == nil && bound && hasText && binding == reportDigest {
+		return false
+	}
 	// A row that still carries the escalation is not re-entered: the state map is in
 	// memory, so the status line is the only witness that survives a restart, and a
 	// fourth round is what the escalation exists to prevent.
 	if escalatedHold(agent) {
 		return true
+	}
+	if readErr == nil && bound {
+		h.forgetDONEReworkReset(agent.ID)
 	}
 	context := h.verifyContextFor(agent, repo, report)
 	if readErr != nil {
@@ -783,11 +889,33 @@ func (h *Handler) gateDoneVerify(agent storage.Agent, content string) bool {
 		// check answers before any lookup, exactly as it did before a run was needed.
 		return h.blockOnUnstatedReport(agent, context, report)
 	}
+	if verdict == nil && !preCheckRunning {
+		// The gate runs the check for the state it is looking at instead of asking the agent to produce a
+		// verdict it will invalidate with its next line. The allowance is per report fingerprint, so a
+		// report that moved is checked again and a failing run is not repeated on every tick.
+		if selfRunBudget(agent.ID, context.key) {
+			if state, err := runGateVerification(h, agent, context); err == nil && state != nil {
+				// A run takes seconds to minutes, and a rework instruction can land
+				// inside it. The binding is what decides whether the report this run
+				// judged is still the agent's business, so it is read again before its
+				// verdict is used — otherwise the tick would pause (or release) the
+				// report the orchestrator just closed, and every layer stays silent
+				// afterwards.
+				if closed, _ := h.doneReworkBinding(agent.ID); closed != "" && hasText && closed == reportDigest {
+					return false
+				}
+				if fresh, running := h.verdictAndRun(context.key); !running {
+					verdict = fresh
+					decision = verdictDecision(verdict)
+				}
+			}
+		}
+	}
 	if verdict == nil {
 		if preCheckRunning {
 			// The pre-check is running right now. Blocking here would tell the agent to
 			// start the run it is in the middle of.
-			return h.holdOnRunningPrecheck(agent, context, previous, false)
+			return h.holdOnRunningPrecheck(agent, context, previous)
 		}
 		return h.blockOnMissingVerdict(agent, context, previous, decision, "")
 	}
@@ -856,35 +984,48 @@ func pendingDecision(context verifyContext) string {
 	return "pending:" + context.key
 }
 
-// holdOnRunningPrecheck freezes the agent while its own pre-check runs. The row is
-// re-checked every tick while it carries this prefix, so the verdict lands without
-// anything else waking the agent.
-//
-// payloadWithheld says the hold was reached from the delivery side, where a DONE
-// message was never stored. It travels with the state so the release asks for that
-// message again instead of declaring the agent finished.
-func (h *Handler) holdOnRunningPrecheck(agent storage.Agent, context verifyContext, previous *doneGateVerifyState, payloadWithheld bool) bool {
+// doneVerifyPendingHoldReason is the status line of a hold while its own pre-check
+// runs. The prefix is the witness the watchdog and heldByVerify read, so the text is
+// written here once and shared by both entry points.
+const doneVerifyPendingHoldReason = "DONE-PENDING-VERIFY: the pre-check for this report is running; the verdict decides"
+
+// pendingPrecheckState is the hold a report gets while its own pre-check runs. The
+// delivery path stores the same state and delivers the payload under it; the gate
+// adds the announcement, which is all the difference between the two.
+func (h *Handler) pendingPrecheckState(agent storage.Agent, context verifyContext, previous *doneGateVerifyState) *doneGateVerifyState {
 	state := &doneGateVerifyState{
-		Fingerprint:     context.key,
-		Status:          doneVerifyPending,
-		DecisionSig:     pendingDecision(context),
-		ReportDigest:    context.reportDigest,
-		Repo:            context.repo,
-		Head:            context.head,
-		Worktree:        context.worktree,
-		Branch:          context.branch,
-		PlanRevision:    context.planRevision,
-		ReportSession:   context.reportSession,
-		Precondition:    verifyClaimsCommand(agent, context.repo),
-		PayloadWithheld: payloadWithheld,
+		Fingerprint:   context.key,
+		Status:        doneVerifyPending,
+		DecisionSig:   pendingDecision(context),
+		ReportDigest:  context.reportDigest,
+		Repo:          context.repo,
+		Head:          context.head,
+		Worktree:      context.worktree,
+		Branch:        context.branch,
+		PlanRevision:  context.planRevision,
+		ReportSession: context.reportSession,
+		Precondition:  verifyClaimsCommand(agent, context.repo),
 	}
 	// The hold is part of the attempt: a tick that lands while the run works must
 	// not reset the rounds the agent already collected, or a correction that starts
-	// its pre-check could erase its way to a fourth block without escalating.
-	state.BlockedRounds, state.RoundNotes = carriedRounds(attemptRounds(agent, previous))
+	// its pre-check could erase its way to a fourth block without escalating. The
+	// profile counter belongs to the attempt for the same reason, and it matters
+	// more: every stage of the profile ladder ends with a commit, so a fresh
+	// pre-check is the rule there, not the exception.
+	attempt := attemptRounds(agent, previous)
+	state.BlockedRounds, state.RoundNotes = carriedRounds(attempt)
+	state.ProfileMissingRounds = carriedProfileMissingRounds(attempt)
+	return state
+}
+
+// holdOnRunningPrecheck freezes the agent while its own pre-check runs. The row is
+// re-checked every tick while it carries this prefix, so the verdict lands without
+// anything else waking the agent.
+func (h *Handler) holdOnRunningPrecheck(agent storage.Agent, context verifyContext, previous *doneGateVerifyState) bool {
+	state := h.pendingPrecheckState(agent, context, previous)
 	news := recordVerdictNotice(state)
 	h.replaceDoneGateVerifyState(agent.ID, state)
-	h.pauseAgent(agent.ID, "DONE-PENDING-VERIFY: the pre-check for this report is running; the verdict decides")
+	h.pauseAgent(agent.ID, doneVerifyPendingHoldReason)
 	if !news {
 		return true
 	}
@@ -915,13 +1056,10 @@ func (h *Handler) releaseOnVerifiedReport(agent storage.Agent, context verifyCon
 	state.Reused = true
 	state.DecisionSig = verdictDecision(verdict)
 	state.Notified = notifiedFor(previous, context.key)
-	// A report whose DONE payload the delivery check withheld still owes that
-	// message. Releasing it as "nothing further to do" would tell the agent to stop
-	// with the handoff unsent.
-	payloadWithheld := previous != nil && previous.PayloadWithheld
-	state.PayloadWithheld = payloadWithheld
-	// A passed report does not carry the attempt's history into the next one.
+	// A passed report does not carry the attempt's history into the next one. Both
+	// counters belong to the attempt, so both start over.
 	state.BlockedRounds = 0
+	state.ProfileMissingRounds = 0
 	state.RoundNotes = nil
 	state.Escalated = false
 	news := recordVerdictNotice(&state)
@@ -938,18 +1076,11 @@ func (h *Handler) releaseOnVerifiedReport(agent storage.Agent, context verifyCon
 	if agent.Status == "paused" {
 		h.unpauseAgent(agent.ID, "DONE-VERIFY", "the DONE report's verdict came from the pre-check")
 	}
-	releasePrompt := doneVerifyReusedReleasePrompt
-	if payloadWithheld {
-		releasePrompt = doneVerifyResendPayloadPrompt
-	}
-	h.deliverVerifyMessage(agent, &state, releasePrompt)
+	h.deliverVerifyMessage(agent, &state, doneVerifyReusedReleasePrompt)
 	if news {
 		notice := fmt.Sprintf(
 			"DONE-VERIFIED: agent %s (%s) reported DONE; the report was already verified by the pre-check, so no run happened at DONE (reused verdict from the pre-check)",
 			safeAgentText(agent.ID), safeAgentText(agent.Section))
-		if payloadWithheld {
-			notice += " Its DONE payload was withheld by the delivery check and never arrived: the agent has been asked to send it again."
-		}
 		h.notifyOrchestrator(agent, notice)
 	}
 	return true
@@ -1044,13 +1175,18 @@ func (h *Handler) announceBlockedReport(agent storage.Agent, state *doneGateVeri
 // staleBecause names the fact that moved since the agent's last verdict, if one is
 // on record. Without one there is nothing to compare, and the block is the simple
 // case: the report was never checked.
+// staleBecause names why a stored verdict no longer applies.
+//
+// Only what the check judged is binding: the commit, the tree and the branch. The report text and the
+// plan revision are not — the agent keeps writing its report while it waits, and closing a plan step is
+// bookkeeping that says nothing about the code under test. Binding a verdict to them discarded the
+// verdicts the loops had just earned, three rounds in a row (2026-11-19). When only the text moved, the
+// gate runs the check itself for the state in front of it (done_gate_selfrun.go).
 func staleBecause(previous *doneGateVerifyState, context verifyContext) string {
 	if previous == nil {
 		return ""
 	}
 	switch {
-	case previous.ReportDigest != "" && previous.ReportDigest != context.reportDigest:
-		return "the report text changed since the last verdict"
 	case previous.Head != "" && previous.Head != context.head:
 		return fmt.Sprintf("HEAD moved from %s to %s", shortHash(previous.Head), shortHash(context.head))
 	case previous.Worktree != "" && context.worktree != "" && previous.Worktree != context.worktree:
@@ -1061,8 +1197,6 @@ func staleBecause(previous *doneGateVerifyState, context verifyContext) string {
 		return "the working tree changed since the verdict: uncommitted work appeared beside the commits"
 	case previous.Branch != "" && previous.Branch != context.branch:
 		return fmt.Sprintf("the branch changed from %s to %s", previous.Branch, context.branch)
-	case previous.PlanRevision != "" && previous.PlanRevision != context.planRevision:
-		return "the plan changed since the last verdict"
 	case previous.ReportSession != "" && previous.ReportSession != context.reportSession:
 		return "the report session changed since the last verdict"
 	}
@@ -1194,15 +1328,27 @@ func (h *Handler) gateVerifyCompliantDone(agent storage.Agent) bool {
 	return h.gateDoneVerify(agent, content)
 }
 
-// reportTemplate is the seven-line shape the verifier reads, printed verbatim:
-// the agent copies it instead of recalling seven line formats from the skill.
-const reportTemplate = `[COMMIT: <full hash>]
-[BRANCH: <pushed branch>]
+// reportTemplate is the shape the verifier reads, printed verbatim: the agent
+// copies it instead of recalling the line formats from the skill. Every slot is
+// a single-token placeholder, because a slot with a space ("<pushed branch>") is
+// not a template to the parser: it reads as a value and becomes a claim the
+// agent never made.
+const reportTemplate = `[COMMIT: <hash>]
+[BRANCH: <branch>]
+[PUSH: <no>]
 [DEPLOY: yes|no]
 Tests run: <command> -> exit <n>
 Files in scope: <path>, <path>
 [EVIDENCE: cold-review=ses_..., consequence=ses_..., security=ses_...]
 [PLAN: <project>]`
+
+// reportDeliveryHint keeps the two delivery lines apart in the template the
+// agent copies. They are alternatives, not a checklist: a pushing run drops the
+// [PUSH] line, a --no-push run omits the [BRANCH] line, and the declined form is
+// authorised by the invocation, not by the shape.
+const reportDeliveryHint = "\n  Of the two delivery lines one belongs in the report: the branch a run pushed, " +
+	"or [PUSH: no] for a run the invocation started with --no-push. A --no-push report omits the [BRANCH] line, " +
+	"and a pushing run omits the [PUSH] line."
 
 // maxCommandChars bounds the command line the message keeps. A report may name a
 // megabyte of command text, and the line is an instruction, not a transcript.
@@ -1229,13 +1375,6 @@ const doneVerifyReleasedPrompt = "DONE-VERIFIED: dein Bericht hat die Prüfung b
 // pre-check. It names that origin, so no reader believes a run happened at DONE.
 const doneVerifyReusedReleasePrompt = "DONE-VERIFIED: dein Bericht hat die Prüfung bestanden. Das Urteil stammt aus der Vorab-Prüfung (verify-claims) und wurde wiederverwendet; beim DONE wurde nichts neu gerechnet. Du bist fertig, es ist nichts weiter zu tun."
 
-// doneVerifyResendPayloadPrompt is the release when the DONE payload itself was
-// withheld. The verdict is in, so the message the agent wanted to send is now
-// deliverable; telling it "nothing further to do" would drop the handoff. The
-// missing delivery is the first thing the reader sees, because the rest of the
-// message reads exactly like an ordinary release.
-const doneVerifyResendPayloadPrompt = "DONE-VERIFIED, aber die Zustellung fehlt: dein Bericht hat die Pruefung bestanden (Urteil aus der Vorab-Pruefung). Deine DONE-Nachricht wurde von der Zustellpruefung zurueckgehalten und ist nie beim Orchestrator angekommen. Setze genau diese DONE-Nachricht jetzt erneut ab."
-
 // doneVerifyEscalatedPrompt is what the held agent reads once the gate has handed
 // its case to the orchestrator. Fixed, like the hold: it asks for nothing but
 // waiting, so a third failed correction cannot become a fourth attempt.
@@ -1253,14 +1392,15 @@ func roundNote(state *doneGateVerifyState) string {
 // Nothing is discarded here, and the agent is not released by it.
 func doneVerifyEscalatedMessage(agent storage.Agent, state *doneGateVerifyState) string {
 	var builder strings.Builder
+	used := roundsUsed(state)
 	builder.WriteString(fmt.Sprintf(
 		"DONE-VERIFY-ESCALATED: agent %s (%s) was blocked %d times on the report %s and is no longer asked to correct it. Last class: %s. The agent stays paused and waits.",
-		safeAgentText(agent.ID), safeAgentText(agent.Section), state.BlockedRounds,
+		safeAgentText(agent.ID), safeAgentText(agent.Section), used,
 		safeAgentText(verifyReportSection(agent.Section)), safeAgentText(state.Kind)))
 	for index, note := range state.RoundNotes {
 		builder.WriteString(fmt.Sprintf("\n  %d. %s", index+1, safeAgentText(note)))
 	}
-	builder.WriteString("\n  Open question: is this an agent fault, an environment gap, or a task the report cannot satisfy? Nothing was discarded; the next decision is yours.")
+	builder.WriteString("\n  " + escalateOpenQuestion(state))
 	if state.Precondition != "" {
 		builder.WriteString("\n  The command that produces a verdict:\n  ")
 		builder.WriteString(state.Precondition)
@@ -1360,6 +1500,21 @@ func doneVerifyBlockedMessage(agent storage.Agent, state *doneGateVerifyState) s
 		builder.WriteString(fmt.Sprintf(
 			"DONE-VERIFY-BLOCKED (verification failed): agent %s (%s) stays paused: %s",
 			safeAgentText(agent.ID), safeAgentText(agent.Section), safeAgentText(state.Reason)))
+	case doneVerifyKindProfileMissing:
+		// The report is not wrong: the verifier has no language for the changed
+		// files. The ladder is printed because the agent has to walk it, and the
+		// last sentence says the block costs no correction round.
+		machineVerdict = true
+		used, limit := roundsOf(state)
+		builder.WriteString(fmt.Sprintf(
+			"DONE-VERIFY-BLOCKED (profile_missing, not the report): agent %s (%s) stays paused: %s\n"+
+				"  The changed files are covered by no language profile. Next, in this order:\n"+
+				"  1. If the language catalog knows the language and its manifest is in the project: `yesmem verify-claims --init` proves the command in the sandbox and writes %s only on a green run — commit that file and send DONE again.\n"+
+				"  2. If the catalog does not know the language: write the profile in the catalog format from the project (Makefile target, scripts, README, test files), prove it with `yesmem verify-claims --prove`, and commit it once the run is green.\n"+
+				"  3. If no command can be derived, or --prove fails for the environment: ask the orchestrator with the candidates and wait.\n"+
+				"  This block is not counted as a blocked round (%d of %d profile rounds used).",
+			safeAgentText(agent.ID), safeAgentText(agent.Section), safeAgentText(state.Reason),
+			verify.ProfilePath, used, limit))
 	default:
 		if state.AwaitingVerdict {
 			if state.StaleBecause != "" {
@@ -1416,6 +1571,7 @@ func doneVerifyBlockedMessage(agent storage.Agent, state *doneGateVerifyState) s
 		}
 		builder.WriteString(" Write it in this shape:\n")
 		builder.WriteString(reportTemplate)
+		builder.WriteString(reportDeliveryHint)
 	} else if state.StaleBecause == "" {
 		// A verdict that no longer applies is not a broken report. Telling the agent
 		// to "fix" an unchanged section sends it to the one thing that is right.
@@ -1490,6 +1646,19 @@ func (h *Handler) doneVerifyBudget() time.Duration {
 	return budget
 }
 
+// doneVerifyMaxBudget is the ceiling a project's own declaration may reach. A
+// repository controls its .yesmem/verify.yaml, so it may ask for more time than
+// the default; the machine decides how much more.
+func (h *Handler) doneVerifyMaxBudget() time.Duration {
+	h.doneVerifyMu.Lock()
+	cfg := h.doneVerify
+	h.doneVerifyMu.Unlock()
+	if cfg == nil {
+		return verify.MaxBudget
+	}
+	return parseVerifyDuration(cfg.MaxBudget, verify.MaxBudget)
+}
+
 // doneVerifyMaxWait is how long a direct call waits for the single verification
 // slot before it reports that another run is still working. The queue had this
 // ceiling; with the queue gone, the caller's own call carries it.
@@ -1527,13 +1696,63 @@ func parseVerifyDuration(value string, fallback time.Duration) time.Duration {
 // between repositories, so every usual one is tried before the base is reported
 // as unavailable; a repository without an upstream leaves the claim
 // unverifiable rather than guessed.
-func verifyMergeBase(repo string) string {
-	for _, ref := range []string{"origin/HEAD", "origin/main", "origin/master", "main", "master"} {
-		if base := verify.MergeBase(repo, ref); base != "" {
-			return base
+// verifyDiffBaseRefs are the ref names a repository's integration line most often
+// carries. They are tie-breakers, not the search set: a repository can have every
+// one of these names and still keep its mainline under a name none of them
+// spells.
+var verifyDiffBaseRefs = []string{"origin/HEAD", "origin/main", "origin/master", "main", "master"}
+
+// verifyMergeBase is the revision a scope claim is judged from.
+//
+// A profile declaration wins: a project whose integration line is neither main
+// nor master says so once, in a file read from the commit, and the report cannot
+// choose it.
+//
+// Without a declaration the base is the nearest ancestor any branch of the
+// repository shares with HEAD. The branch under test is excluded, because its own
+// remote copy is always nearer than the line it left — taking it would judge the
+// scope as "what is unpushed" and confirm a diff that omits earlier work. A
+// candidate equal to HEAD is no base at all (the diff would be empty), and a
+// tie is broken by the conventional names above, so the choice never depends on
+// the order the refs happen to be listed in.
+func verifyMergeBase(repo, declared string) string {
+	if declared != "" {
+		return declared
+	}
+	own := verify.Branch(repo)
+	skip := map[string]bool{}
+	if own != "" {
+		skip["refs/heads/"+own] = true
+		skip["refs/remotes/origin/"+own] = true
+	}
+	best, bestDistance, bestRank := "", -1, len(verifyDiffBaseRefs)+1
+	seen := map[string]bool{}
+	for _, ref := range engine.Refs(repo) {
+		if skip[ref] {
+			continue
+		}
+		base := verify.MergeBase(repo, ref)
+		if base == "" || seen[base] {
+			continue
+		}
+		seen[base] = true
+		distance := engine.Distance(repo, base)
+		if distance <= 0 {
+			continue
+		}
+		rank := len(verifyDiffBaseRefs)
+		for index, preferred := range verifyDiffBaseRefs {
+			if strings.HasSuffix(ref, "/"+preferred) || ref == preferred {
+				rank = index
+				break
+			}
+		}
+		if bestDistance < 0 || distance < bestDistance ||
+			(distance == bestDistance && rank < bestRank) {
+			best, bestDistance, bestRank = base, distance, rank
 		}
 	}
-	return ""
+	return best
 }
 
 // verifyHead is the commit the inspected tree stands on. It is part of the

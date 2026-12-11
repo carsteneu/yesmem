@@ -142,6 +142,9 @@ func CheckMutation(claim engine.Claim, ctx *engine.Ctx) engine.Verdict {
 		return *verdict
 	}
 	if len(scope.groups) == 0 {
+		if uncovered := scope.uncoveredVerdict("mutate"); uncovered != nil {
+			return *uncovered
+		}
 		return engine.Unverifiable(
 			"no changed production line in scope; there is nothing to mutate" + scope.note()).
 			WithClass(engine.ClassDefect)

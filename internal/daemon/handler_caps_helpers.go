@@ -4,17 +4,26 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/carsteneu/yesmem/internal/capfile"
+	"github.com/carsteneu/yesmem/internal/config"
+	"github.com/carsteneu/yesmem/internal/repo"
 	"github.com/carsteneu/yesmem/internal/textutil"
 )
 
 // parseScriptsParam decodes the `scripts` param of save_cap into validated
 // ScriptMeta values, applying defaults and provider-form conversion for REPL
 // bodies so storage holds the canonical adapter-decoupled form.
-func parseScriptsParam(s string) ([]ScriptMeta, error) {
+//
+// existing carries the scripts of the cap the save replaces; a script of the
+// same name keeps every field the incoming object does not name. The JSON is
+// decoded twice for that — once into the struct and once into the raw keys —
+// because "sandbox is absent" and "sandbox is empty" are different statements:
+// the first keeps the stored profile, the second clears it.
+func parseScriptsParam(s string, existing []ScriptMeta) ([]ScriptMeta, error) {
 	if s == "" {
 		return nil, fmt.Errorf("scripts is required (JSON array)")
 	}
@@ -22,12 +31,67 @@ func parseScriptsParam(s string) ([]ScriptMeta, error) {
 	if err := json.Unmarshal([]byte(s), &raw); err != nil {
 		return nil, fmt.Errorf("scripts: invalid JSON: %w", err)
 	}
+	if len(existing) > 0 {
+		var present []map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(s), &present); err != nil {
+			return nil, fmt.Errorf("scripts: invalid JSON: %w", err)
+		}
+		raw = inheritScriptFields(raw, present, existing)
+	}
 	return normalizeScripts(raw)
 }
 
-func scriptsFromSaveCapParams(name string, params map[string]any) ([]ScriptMeta, error) {
+// inheritScriptFields copies the fields of a stored script into an incoming
+// script of the same name that does not name them. Body and name stay the
+// caller's: a body is what a save is for.
+func inheritScriptFields(incoming []ScriptMeta, present []map[string]json.RawMessage, existing []ScriptMeta) []ScriptMeta {
+	byName := make(map[string]ScriptMeta, len(existing))
+	for _, sc := range existing {
+		byName[sc.Name] = sc
+	}
+	for i := range incoming {
+		old, ok := byName[incoming[i].Name]
+		if !ok {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if i < len(present) {
+			fields = present[i]
+		}
+		named := func(key string) bool {
+			_, ok := fields[key]
+			return ok
+		}
+		if !named("kind") {
+			incoming[i].Kind = old.Kind
+		}
+		if !named("runtime") {
+			incoming[i].Runtime = old.Runtime
+		}
+		if !named("lang") {
+			incoming[i].Lang = old.Lang
+		}
+		// The schema belongs to the tool form: a handler may not carry one, so a save
+		// that switches the kind must not inherit it.
+		if !named("schema") && incoming[i].Kind != "handler" {
+			incoming[i].Schema = old.Schema
+		}
+		if !named("sandbox") {
+			incoming[i].Sandbox = old.Sandbox
+		}
+		if !named("allowed_hosts") {
+			incoming[i].AllowedHosts = old.AllowedHosts
+		}
+		if !named("timeout") {
+			incoming[i].Timeout = old.Timeout
+		}
+	}
+	return incoming
+}
+
+func scriptsFromSaveCapParams(name string, params map[string]any, existing []ScriptMeta) ([]ScriptMeta, error) {
 	if scriptsJSON := stringOr(params, "scripts", ""); scriptsJSON != "" {
-		return parseScriptsParam(scriptsJSON)
+		return parseScriptsParam(scriptsJSON, existing)
 	}
 
 	handlerBash := stringOr(params, "handler_bash", "")
@@ -145,14 +209,38 @@ func capIsProjectBound(project string, meta CapMeta) bool {
 	return project != "" || meta.Scope == "project"
 }
 
+// projectSandboxLockEnforced is the one place that decides whether the
+// scope=project/sandbox=none lock applies. save_cap, move_cap, execute_cap and
+// the scheduler ask it directly; the disk sync, the caps-directory watcher and
+// the export receive the same value as a parameter, because capfile has to stay
+// free of a config dependency. One config key feeds all of them
+// (applyCapsSandboxPolicy), so the sites cannot drift apart.
+func (h *Handler) projectSandboxLockEnforced() bool {
+	return h.capsSandboxLockEnabled
+}
+
+// applyCapsSandboxPolicy copies caps.enforce_project_sandbox into the handler and
+// logs the active rule once: the switch's effect is otherwise only visible in a
+// refused save. It is the single read of the config key.
+func applyCapsSandboxPolicy(h *Handler, cfg *config.Config) {
+	h.capsSandboxLockEnabled = cfg.Caps.EnforceProjectSandbox
+	if h.capsSandboxLockEnabled {
+		log.Printf("[caps] project sandbox lock enforced: project-bound caps may not use sandbox=none (caps.enforce_project_sandbox=true)")
+		return
+	}
+	log.Printf("[caps] project sandbox lock off: project-bound caps may run unsandboxed (caps.enforce_project_sandbox=false)")
+}
+
 // validateScriptSandboxForScope holds save_cap to the same lock the CAP.md
 // parser enforces: a cap bound to a project may not run a script unsandboxed.
 //
 // The check runs on the EFFECTIVE profile, not on the raw string: an omitted
 // sandbox line inherits the configured default, and with
 // default_sandbox_profile=none that default is none just like a written-out
-// none (YM-230). It also rejects a profile that cannot be parsed, because the
-// lock cannot vouch for a value it cannot resolve.
+// none (YM-230). A profile it cannot parse is rejected whether the lock is on or
+// off, because that is a data error, not a policy question — a stored value
+// nothing can resolve would leave the row unreadable for every reader
+// (ParseCapMeta refuses it on the way back in).
 //
 // lockApplies is the caller's answer to "does this save leave the cap bound to a
 // project". The lock is keyed on that binding, not on the raw scope param:
@@ -170,12 +258,13 @@ func (h *Handler) validateScriptSandboxForScope(lockApplies, metadataOnlySameBin
 	if !lockApplies {
 		return nil
 	}
+	lockEnforced := h.projectSandboxLockEnforced()
 	for _, sc := range scripts {
 		profile, err := h.resolveScriptSandbox(sc.Sandbox)
 		if err != nil {
 			return fmt.Errorf("script %q: %w", sc.Name, err)
 		}
-		if profile != ProfileNone {
+		if !lockEnforced || profile != ProfileNone {
 			continue
 		}
 		if metadataOnlySameBinding {
@@ -325,20 +414,105 @@ func capRowRepairedSinceImport(meta CapMeta) bool {
 
 // capUnchanged reports whether a save would leave the stored cap exactly as it is.
 // It answers the import gate's real question — is there anything to change — over
-// the scripts and the metadata CapMeta carries. The free-text sections a CAP.md
-// also has (Purpose, Database) are not part of CapMeta and are never imported by
-// CapFileToParams, so a file that changes only those reads as unchanged.
+// everything a CAP.md round trip carries. Purpose and the section list are part of
+// that: they are the file's documentation, and while they were left out a file
+// whose only edit was in its prose read as "content matches" and the text never
+// landed. The stored DDL is not compared: ## Database is regenerated from the live
+// schema on export, so its text is not the file's to change.
 // Version and ImportedVersion stay out (they move independently of the content),
 // and so does TestDate (stamped per save, so it would report a change every time).
 func capUnchanged(old CapMeta, oldProject string, next CapMeta, nextProject string) bool {
 	return capScriptsEqual(old.Scripts, next.Scripts) &&
 		old.Description == next.Description &&
+		strings.TrimSpace(old.Purpose) == strings.TrimSpace(next.Purpose) &&
+		strings.TrimSpace(old.Preamble) == strings.TrimSpace(next.Preamble) &&
+		capSectionsEqual(old.Sections, next.Sections) &&
 		strings.Join(old.Requires, ",") == strings.Join(next.Requires, ",") &&
 		strings.Join(old.Tags, ",") == strings.Join(next.Tags, ",") &&
 		old.Tested == next.Tested &&
 		old.AutoActive == next.AutoActive &&
+		old.Expose == next.Expose &&
 		capScope(old.Scope, oldProject) == capScope(next.Scope, nextProject) &&
 		capActionsEqual(old.Actions, next.Actions)
+}
+
+// capSectionsEqual compares two stored section lists: the names in their order,
+// and the bodies of the sections the row keeps as text. The modelled ones are
+// rebuilt on export, so their stored form is a name and nothing else.
+func capSectionsEqual(a, b []CapSectionMeta) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name {
+			return false
+		}
+		if !capfile.IsModelledSection(a[i].Name) &&
+			strings.TrimRight(a[i].Body, "\n") != strings.TrimRight(b[i].Body, "\n") {
+			return false
+		}
+	}
+	return true
+}
+
+// genericCapNames are the names a cap must not have when it is created: a verb
+// or a bare noun without an object says what the cap does in general and nothing
+// about what it does here. Such a name collides with the next project's cap of
+// the same name, shadows it in every listing, and reads as a built-in. The list
+// is deliberately finite: it names the words that were actually used as cap
+// names (measured 25.11.2026, "deploy" among them).
+var genericCapNames = map[string]bool{
+	"deploy": true, "test": true, "run": true, "check": true, "build": true,
+	"sync": true, "update": true, "ping": true, "probe": true, "tool": true,
+	"helper": true, "script": true, "main": true, "exec": true, "execute": true,
+	"start": true, "stop": true, "status": true, "install": true, "setup": true,
+	"fetch": true, "search": true, "list": true, "get": true, "save": true,
+	"load": true, "cleanup": true,
+}
+
+// capNameIsSpecific refuses a generic name for a new cap and names the concrete
+// alternative: "<project-basename>_<name>".
+func capNameIsSpecific(name, project string) error {
+	if !genericCapNames[name] {
+		return nil
+	}
+	if suggestion := capNameSuggestion(name, project); suggestion != "" {
+		return fmt.Errorf("%q is too generic to be a cap name; use %q, or another name that says what this cap does", name, suggestion)
+	}
+	return fmt.Errorf("%q is too generic to be a cap name; use a name that says what this cap does, prefixed with the project it belongs to", name)
+}
+
+// capNameSuggestion builds the prefix the message offers. Without a project there
+// is no basename to borrow, so the message asks for the missing object instead of
+// inventing one.
+func capNameSuggestion(name, project string) string {
+	if project == "" {
+		// No basename to borrow. An invented placeholder would be a name the
+		// validator rejects, so the caller gets wording instead.
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(repo.RootOrSelf(project)))
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	prefix := strings.Trim(b.String(), "_")
+	if prefix == "" {
+		return ""
+	}
+	if prefix[0] < 'a' || prefix[0] > 'z' {
+		prefix = "cap_" + prefix
+	}
+	suggestion := prefix + "_" + name
+	if len(suggestion) > 64 {
+		suggestion = suggestion[:64]
+	}
+	return suggestion
 }
 
 // capScope folds the two spellings of a user-scoped cap into one: no scope with no

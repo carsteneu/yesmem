@@ -129,7 +129,7 @@ sandbox: strict
 
 - `kind: tool` + `runtime: bash` REQUIRES a `schema:` line. Use `{"type":"object"}` for no-arg bash tools (parser otherwise rejects with `missing schema for bash tool`).
 - `sandbox: strict` overrides the scheduled-job profile and the daemon default. Resolution order: per-script > job > daemon default.
-- `scope: user` is required if you set `sandbox: none` (which this cap doesn't, but worth knowing). `scope: project` + `sandbox: none` is rejected by the parser.
+- `scope: user` keeps `sandbox: none` unambiguous: an unsandboxed project cap is refused only while `caps.enforce_project_sandbox` is on, and off is the default. This cap does not set it either way.
 - Single-line bash. No heredoc. Chain with `&&`/`;`. Output to stdout is the return value; non-zero exit signals error to the scheduler.
 - A sandboxed run reaches only the restricted job socket, and `YESMEM_SOCK` points at it. Check `${YESMEM_SOCK:-$HOME/.claude/yesmem/daemon.sock}`: the full daemon socket is masked inside the sandbox. Under `sandbox: strict` the home is a tmpfs, so neither path exists there.
 
@@ -305,13 +305,13 @@ async () => {
 
 **Notes**:
 
-- `scope: project` means the cap is only available when working inside the matching project. The CAP.md must NOT use `sandbox: none` on any script — parser will reject. Use `sandbox: standard` or omit (omitting is fine; default is `standard`).
+- `scope: project` means the cap is only available when working inside the matching project. `sandbox: none` on a project-scoped cap is refused only while `caps.enforce_project_sandbox` is on; with it off the cap runs unsandboxed on the host. Use `sandbox: standard` or omit (omitting is fine; default is `standard`).
 - `auto_active: true` + `scope: project` = auto-injected only when the project context matches.
 - `auto_active: true` + `scope: user` = auto-injected globally. Use sparingly — every session pays the token cost in the system prompt.
 
 **Common mistakes**:
 
-- `scope: project` + `sandbox: none` → parser error `script "X": sandbox=none not allowed on scope=project caps (use scope=user)`. To bypass sandbox you must move scope to `user`.
+- `scope: project` + `sandbox: none` → `script "X": sandbox=none not allowed on scope=project caps (use scope=user)` while `caps.enforce_project_sandbox` is on. With the switch off the save succeeds and the cap runs unsandboxed. To bypass the sandbox on purpose, scope to `user` and be explicit about it.
 - Setting `auto_active: true` for an experimental cap. Promote to `auto_active: true` only after the cap proves its universal value. Easy to retract via supersede, but you pay tokens until you do.
 
 ---

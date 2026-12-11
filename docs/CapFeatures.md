@@ -353,15 +353,15 @@ Proxy injects hint: "You have used this pattern 5× times.
 
 1. **Normalization** (`repl_pattern.go`): Commands are normalized to "shape hashes" — variable parts (URLs, IDs, timestamps) are replaced by placeholders, so `curl https://api.example.com/v1/users/123` and `curl https://api.example.com/v1/users/456` produce the same hash.
 
-2. **Recording** (proxy → daemon): Every REPL/bash tool call is reported by the proxy to the daemon (`record_repl_pattern`). The daemon stores shape hash + raw command + project + timestamp in the `repl_patterns` table.
+2. **Recording** (proxy → daemon): Every REPL/bash tool call and every Code-Mode script is reported by the proxy to the daemon (`record_repl_pattern`). The daemon stores shape hash + raw command + project + timestamp in the `repl_pattern_observations` table. A Code-Mode script is recorded by its tool-call sequence (`tools.<ns>.<tool> -> …`), not by its JavaScript: two spellings of one workflow with different variable names or double-quoted literals produce the same hash.
 
 3. **Detection** (`repl_pattern_detect.go`): Proxy checks per request whether a pattern suggestion is due. Triggers when:
-   - Shape hash seen ≥ `minCount` times (default: 5) for the project
+   - Shape hash seen ≥ `minCount` times (`threshold`, default: 3 in the daemon) for the project
    - Pattern not yet saved as a cap
    - Pattern not dismissed
-   - Pattern not "trivial" (filtered via `isTrivialShape`)
+   - Pattern not "trivial" (filtered via `isTrivialShape`, which also rejects a one-call Code-Mode script)
 
-4. **Suggestion**: Proxy injects hint text into the next response, suggesting saving the pattern as a capability.
+4. **Suggestion**: Proxy injects hint text into the next user turn. A shape an active cap covers is answered with `cap_search(name=...)`; a shape no cap covers is answered with `save_cap(...)` — a shell wording for the REPL, and a Code-Mode wording (`tools.yesmem.save_cap`) for opencode, which is the only profile that receives the build hint without the Claude text.
 
 5. **Dismiss**: User can reject the suggestion. After 3 dismissals the pattern is permanently ignored.
 
@@ -511,7 +511,7 @@ Capabilities registered in the system (as of 2026-04-21):
 | `cap_collect` | Collect-and-prep over store() primitives for analysis | handler_repl |
 | `cap_save_analysis` | Persist analysis results append-only | handler_repl |
 | `reddit_research` | Topic research: parallel search, fetch top posts, haiku() classification + synthesis | handler_repl (composite) |
-| `cap_delete` | Remove capability completely (learnings DB + cap_store tables) | handler_repl |
+| `cap_delete` | Remove capability completely (learnings DB + cap_store tables + the on-disk `<capsDir>/<name>/`) | handler_repl |
 | `proxy_health` | Proxy/daemon health from journalctl, count errors, store in cap_store | handler_repl |
 
 ---

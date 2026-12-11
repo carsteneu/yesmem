@@ -16,20 +16,27 @@ import (
 const los56fCapsJSON = `[{"id":1,"project":"alpha","source":"user_stated","meta":{"cap_name":"reddit_fetch","cap_description":"Reddit","cap_scripts":[]}}]`
 const los56fSuggestionJSON = `{"pattern":{"id":99,"project":"alpha","shape_hash":"deadbeefcafebabe","first_cmd_example":"sqlite3 caps.db SELECT FROM cap_reddit__posts","matched_cap":"reddit_fetch","count":7,"dismiss_count":0}}`
 
-// The REPL-pattern suggestion exists for the Claude Code REPL: it names a cap
-// function the model can call directly and the MCP tools cap_search and
+// The REPL-pattern hint exists for the Claude Code REPL: it names a cap function
+// the REPL can call directly and the MCP tools cap_search and
 // dismiss_repl_pattern. An opencode session has no REPL and no bare cap
-// function; it reaches a cap through execute_cap with an fn argument. The hint
-// therefore sends it after a construct that does not exist in its dialect.
+// function; it reaches a cap through execute_cap with an fn argument. That text
+// therefore stays Claude-only.
+//
+// Since 09.12.2026 the opencode profile does ask the same RPC — for the other
+// answer it can hold, "no cap covers this shape, build one", which is worded for
+// Code Mode. The fixture's pattern is matched to a cap, so nothing is injected
+// there; what this test still guards is that the Claude construct never reaches a
+// non-Claude session, and that codex asks nothing at all.
 func TestLos56fReplPatternSuggestionIsClaudeOnly(t *testing.T) {
 	tests := []struct {
-		name        string
-		profile     models.PromptProfile
-		wantSuggest bool
+		name           string
+		profile        models.PromptProfile
+		wantRPC        bool
+		wantClaudeText bool
 	}{
-		{name: "claude repl", profile: models.ProfileClaude, wantSuggest: true},
-		{name: "opencode code mode", profile: models.ProfileOpencode, wantSuggest: false},
-		{name: "codex mcp tools", profile: models.ProfileCodex, wantSuggest: false},
+		{name: "claude repl", profile: models.ProfileClaude, wantRPC: true, wantClaudeText: true},
+		{name: "opencode code mode", profile: models.ProfileOpencode, wantRPC: true, wantClaudeText: false},
+		{name: "codex mcp tools", profile: models.ProfileCodex, wantRPC: false, wantClaudeText: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,19 +52,25 @@ func TestLos56fReplPatternSuggestionIsClaudeOnly(t *testing.T) {
 				return nil, errors.New("unexpected: " + method)
 			}
 			req := map[string]any{
-				"messages": []any{map[string]any{"role": "user", "content": "do the thing"}},
+				"messages": []any{
+					map[string]any{"role": "user", "content": "run it"},
+					map[string]any{"role": "assistant", "content": []any{
+						map[string]any{"type": "tool_use", "name": "bash", "input": map[string]any{"command": "go test ./..."}},
+					}},
+					map[string]any{"role": "user", "content": "do the thing"},
+				},
 			}
 			if !injectCapabilitiesTurnImpl(req, "tid", "", tc.profile, queryFn, nil, nil) {
 				t.Fatalf("inject returned false")
 			}
-			if suggested != tc.wantSuggest {
-				t.Errorf("REPL suggestion requested = %v, want %v", suggested, tc.wantSuggest)
+			if suggested != tc.wantRPC {
+				t.Errorf("REPL suggestion requested = %v, want %v", suggested, tc.wantRPC)
 			}
 			msgs := req["messages"].([]any)
 			content, _ := msgs[len(msgs)-1].(map[string]any)["content"].(string)
-			if strings.Contains(content, "REPL-Pattern") != tc.wantSuggest {
+			if strings.Contains(content, "REPL-Pattern") != tc.wantClaudeText {
 				t.Errorf("last user message carries the REPL hint = %v, want %v: %s",
-					strings.Contains(content, "REPL-Pattern"), tc.wantSuggest, content)
+					strings.Contains(content, "REPL-Pattern"), tc.wantClaudeText, content)
 			}
 		})
 	}

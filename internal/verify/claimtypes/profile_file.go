@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -35,6 +36,17 @@ const MaxProfileBytes = 1 << 20
 // value, an explicit empty value removes it.
 type profileFile struct {
 	Languages []profileLanguage `yaml:"languages"`
+	// DiffBase names the revision a scope claim is judged from. A repository
+	// whose integration line is neither main nor master cannot state that in a
+	// ref name, and the merge-base heuristic then diffs a branch against a line
+	// it never left. The declaration is read from the commit, so it is the
+	// project's word and not the report's.
+	DiffBase string `yaml:"diff_base"`
+	// Budget is how long one verification run of this project needs. A suite that
+	// compiles from cold does not fit the built-in default, and only the project
+	// knows how long its own suite takes. The verifier caps it: a repository may
+	// ask for more time, never for unbounded time.
+	Budget string `yaml:"budget"`
 }
 
 type profileLanguage struct {
@@ -50,6 +62,14 @@ type profileLanguage struct {
 	SandboxEnv        *map[string]string `yaml:"sandbox_env"`
 	Requires          *[]string          `yaml:"requires"`
 	SandboxCache      *string            `yaml:"sandbox_cache"`
+	// Detect and ProposeOnly are catalog fields. They are read here because the
+	// catalog carries the same entries as the project profile, and a project
+	// profile that names one is refused in parseProfile: detection belongs to
+	// the operator's catalog, not to the repository under judgement. omitempty
+	// keeps the writer from emitting them into a generated profile, where they
+	// would read as a statement the project never made.
+	Detect      *DetectRule `yaml:"detect,omitempty"`
+	ProposeOnly *bool       `yaml:"propose_only,omitempty"`
 }
 
 // ProfileCommands are the commands the project's own file states, split by the
@@ -58,6 +78,11 @@ type profileLanguage struct {
 type ProfileCommands struct {
 	Tests    []string
 	Coverage []string
+	// DiffBase is the revision the profile names for a scope claim, or "" when
+	// the file does not declare one.
+	DiffBase string
+	// Budget is the run budget the profile names, or 0 when it declares none.
+	Budget time.Duration
 }
 
 // CommittedProfile reads the commands from the profile the commits carry.
@@ -112,7 +137,7 @@ func ResolveProfile(repo string, builtin []engine.Language) (ResolvedProfile, er
 	if !found {
 		return ResolvedProfile{Languages: builtin}, nil
 	}
-	languages, err := mergeLanguages(builtin, file)
+	languages, err := mergeLanguages(builtin, file.Languages)
 	if err != nil {
 		return ResolvedProfile{}, err
 	}
@@ -122,9 +147,9 @@ func ResolveProfile(repo string, builtin []engine.Language) (ResolvedProfile, er
 // commandsOf collects the commands the file names, one list per claim family. An
 // entry the file names as empty is no command: it removes the built-in value and
 // names nothing that may run.
-func commandsOf(file []profileLanguage) ProfileCommands {
-	commands := ProfileCommands{}
-	for _, entry := range file {
+func commandsOf(document profileDocument) ProfileCommands {
+	commands := ProfileCommands{DiffBase: document.DiffBase, Budget: document.Budget}
+	for _, entry := range document.Languages {
 		if entry.TestCommand != nil && strings.TrimSpace(*entry.TestCommand) != "" {
 			commands.Tests = append(commands.Tests, *entry.TestCommand)
 		}
@@ -273,46 +298,57 @@ func profileLanguageOf(language engine.Language) profileLanguage {
 	return entry
 }
 
+// readBounded reads at most limit bytes and refuses a larger file. The profile
+// and the catalog are both read on the verifier's single slot, so their size is
+// bounded like the report's: host or repository content must not be able to make
+// the daemon allocate without limit.
+func readBounded(reader io.Reader, limit int) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf("is larger than %d bytes; the file is configuration, not data", limit)
+	}
+	return data, nil
+}
+
 // loadProfileFile reads the project's file. found is false when there is none,
 // which is the ordinary case and not an error.
-func loadProfileFile(repo string) (entries []profileLanguage, found bool, err error) {
+func loadProfileFile(repo string) (document profileDocument, found bool, err error) {
 	if repo == "" {
-		return nil, false, nil
+		return profileDocument{}, false, nil
 	}
 	path := filepath.Join(repo, ProfilePath)
-	// A profile is a regular file. Following a symlink here would read a host
-	// path (or block on a FIFO) from repository content, and a dangling link
+	// A profile is a regular file, opened once: following a symlink would read a
+	// host path (or block on a FIFO) from repository content, and a dangling link
 	// would silently read as "no profile" and fall back to the built-ins.
-	info, statErr := os.Lstat(path)
-	if errors.Is(statErr, os.ErrNotExist) {
-		return nil, false, nil
+	file, openErr := openRegularFile(path, "profile")
+	if errors.Is(openErr, os.ErrNotExist) {
+		return profileDocument{}, false, nil
 	}
-	if statErr != nil {
-		return nil, false, fmt.Errorf("%s cannot be read: %v", ProfilePath, statErr)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("%s is %s; a profile must be a regular file",
-			ProfilePath, describeFileMode(info.Mode()))
-	}
-	file, openErr := os.Open(path)
 	if openErr != nil {
-		return nil, false, fmt.Errorf("%s cannot be read: %v", ProfilePath, openErr)
+		return profileDocument{}, false, fmt.Errorf("%s %v", ProfilePath, openErr)
 	}
 	defer func() { _ = file.Close() }()
 
-	data, readErr := io.ReadAll(io.LimitReader(file, MaxProfileBytes+1))
+	data, readErr := readBounded(file, MaxProfileBytes)
 	if readErr != nil {
-		return nil, false, fmt.Errorf("%s cannot be read: %v", ProfilePath, readErr)
+		return profileDocument{}, false, fmt.Errorf("%s %v", ProfilePath, readErr)
 	}
-	if len(data) > MaxProfileBytes {
-		return nil, false, fmt.Errorf("%s is larger than %d bytes; a profile is configuration, not data",
-			ProfilePath, MaxProfileBytes)
-	}
-	entries, parseErr := parseProfile(data)
+	document, parseErr := parseProfile(data)
 	if parseErr != nil {
-		return nil, false, fmt.Errorf("%s: %v", ProfilePath, parseErr)
+		return profileDocument{}, false, fmt.Errorf("%s: %v", ProfilePath, parseErr)
 	}
-	return entries, true, nil
+	return document, true, nil
+}
+
+// profileDocument is what the file says: the language entries and the
+// repository-level settings beside them.
+type profileDocument struct {
+	Languages []profileLanguage
+	DiffBase  string
+	Budget    time.Duration
 }
 
 // parseProfile turns the bytes into the file's document shape.
@@ -322,7 +358,67 @@ func loadProfileFile(repo string) (entries []profileLanguage, found bool, err er
 // Everything below the container is decoded strictly: an unknown key is a
 // person's typo, and ignoring it would leave them with a setting that never
 // applies.
-func parseProfile(data []byte) ([]profileLanguage, error) {
+func parseProfile(data []byte) (profileDocument, error) {
+	if _, err := languagesNodes(data); err != nil {
+		return profileDocument{}, err
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	var parsed profileFile
+	if err := decoder.Decode(&parsed); err != nil {
+		return profileDocument{}, err
+	}
+	for index, entry := range parsed.Languages {
+		if strings.TrimSpace(entry.Name) == "" {
+			return profileDocument{}, fmt.Errorf("language %d has no 'name'", index+1)
+		}
+		if entry.Detect != nil || entry.ProposeOnly != nil {
+			// Detection and the proposal-only mark are the operator's catalog's
+			// business. A repository that declared them would write a rule the
+			// verifier reads about itself, and init never consults this file.
+			return profileDocument{}, fmt.Errorf("language %q: 'detect' and 'propose_only' belong in "+
+				"the language catalog (%s), not in a project profile", entry.Name, CatalogFileName)
+		}
+		if err := validateProfileLanguage(entry); err != nil {
+			return profileDocument{}, err
+		}
+	}
+	budget, err := parseProfileBudget(parsed.Budget)
+	if err != nil {
+		return profileDocument{}, err
+	}
+	return profileDocument{
+		Languages: parsed.Languages,
+		DiffBase:  strings.TrimSpace(parsed.DiffBase),
+		Budget:    budget,
+	}, nil
+}
+
+// parseProfileBudget reads the project's run budget. Empty means no declaration;
+// anything else has to be a positive Go duration, because a value nobody can apply
+// would leave the reader with a setting that never takes effect.
+func parseProfileBudget(value string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0, nil
+	}
+	budget, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("budget %q is not a duration (e.g. 20m, 1h)", trimmed)
+	}
+	if budget <= 0 {
+		return 0, fmt.Errorf("budget %q must be positive", trimmed)
+	}
+	return budget, nil
+}
+
+// languagesNodes returns the entries of a profile-shaped document without
+// decoding them: the container is checked on the YAML node before the typed
+// decode, because a type error from the decoder names a Go type, not the field
+// the human wrote. Both the project profile and the catalog read their entries
+// here, so the container's rules have one place.
+func languagesNodes(data []byte) ([]*yaml.Node, error) {
 	var document yaml.Node
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return nil, err
@@ -349,22 +445,7 @@ func parseProfile(data []byte) ([]profileLanguage, error) {
 	if len(list.Content) == 0 {
 		return nil, errors.New("'languages' is an empty list; the file would change nothing")
 	}
-
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	decoder.KnownFields(true)
-	var parsed profileFile
-	if err := decoder.Decode(&parsed); err != nil {
-		return nil, err
-	}
-	for index, entry := range parsed.Languages {
-		if strings.TrimSpace(entry.Name) == "" {
-			return nil, fmt.Errorf("language %d has no 'name'", index+1)
-		}
-		if err := validateProfileLanguage(entry); err != nil {
-			return nil, err
-		}
-	}
-	return parsed.Languages, nil
+	return list.Content, nil
 }
 
 // validateProfileLanguage rejects the settings that would be silently dead:
@@ -454,39 +535,47 @@ func mergeLanguages(builtin []engine.Language, file []profileLanguage) ([]engine
 		}
 		language := &merged[index]
 		language.Name = entry.Name
-		if entry.SourceExtensions != nil {
-			language.Extensions = *entry.SourceExtensions
-		}
-		if entry.TestFilePatterns != nil {
-			language.TestFilePatterns = *entry.TestFilePatterns
-		}
-		if entry.TestCommand != nil {
-			language.TestCommand = *entry.TestCommand
-		}
-		if entry.CoverageCommand != nil {
-			language.CoverageCommand = *entry.CoverageCommand
-		}
-		if entry.CoverageFormat != nil {
-			language.CoverageFormat = *entry.CoverageFormat
-		}
-		if entry.CoverageArtifact != nil {
-			language.CoverageArtifact = *entry.CoverageArtifact
-		}
-		if entry.BuildErrorPattern != nil {
-			language.BuildErrorPatterns = *entry.BuildErrorPattern
-		}
-		if entry.SandboxReadOnly != nil {
-			language.SandboxReadOnly = *entry.SandboxReadOnly
-		}
-		if entry.SandboxEnv != nil {
-			language.SandboxEnv = *entry.SandboxEnv
-		}
-		if entry.Requires != nil {
-			language.Requires = *entry.Requires
-		}
-		if entry.SandboxCache != nil {
-			language.SandboxCache = *entry.SandboxCache
-		}
+		applyProfileLanguage(language, entry)
 	}
 	return merged, nil
+}
+
+// applyProfileLanguage is the one place the replacement rules live: a field the
+// entry names replaces, a field it does not name keeps its value. The project
+// file and the catalog both come through here, so a rule cannot drift between
+// them.
+func applyProfileLanguage(language *engine.Language, entry profileLanguage) {
+	if entry.SourceExtensions != nil {
+		language.Extensions = *entry.SourceExtensions
+	}
+	if entry.TestFilePatterns != nil {
+		language.TestFilePatterns = *entry.TestFilePatterns
+	}
+	if entry.TestCommand != nil {
+		language.TestCommand = *entry.TestCommand
+	}
+	if entry.CoverageCommand != nil {
+		language.CoverageCommand = *entry.CoverageCommand
+	}
+	if entry.CoverageFormat != nil {
+		language.CoverageFormat = *entry.CoverageFormat
+	}
+	if entry.CoverageArtifact != nil {
+		language.CoverageArtifact = *entry.CoverageArtifact
+	}
+	if entry.BuildErrorPattern != nil {
+		language.BuildErrorPatterns = *entry.BuildErrorPattern
+	}
+	if entry.SandboxReadOnly != nil {
+		language.SandboxReadOnly = *entry.SandboxReadOnly
+	}
+	if entry.SandboxEnv != nil {
+		language.SandboxEnv = *entry.SandboxEnv
+	}
+	if entry.Requires != nil {
+		language.Requires = *entry.Requires
+	}
+	if entry.SandboxCache != nil {
+		language.SandboxCache = *entry.SandboxCache
+	}
 }

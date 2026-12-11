@@ -29,6 +29,10 @@ type APIGate struct {
 
 	extractTracker *BudgetTracker
 	qualityTracker *BudgetTracker
+	// chatTracker meters user-facing completions (a Rocket.Chat reply). It is its
+	// own bucket because the reply must not compete with background work: an
+	// extraction or narrative day that runs dry must not silence the chat.
+	chatTracker *BudgetTracker
 
 	reserveUSD float64 // budget reserve per check (default: 0.50)
 }
@@ -47,6 +51,16 @@ func NewAPIGate(extractTracker, qualityTracker *BudgetTracker, threshold int, re
 		threshold:      threshold,
 		reserveUSD:     reserveUSD,
 	}
+}
+
+// SetChatTracker publishes the tracker of the user-facing completion bucket. It
+// is a setter rather than a constructor argument so the existing call sites and
+// tests keep their two-tracker shape; a gate without it treats "chat" as
+// unmetered, which only happens when no chat budget is configured.
+func (g *APIGate) SetChatTracker(t *BudgetTracker) {
+	g.mu.Lock()
+	g.chatTracker = t
+	g.mu.Unlock()
 }
 
 // Check verifies API health and budget before making a call.
@@ -156,6 +170,8 @@ func (g *APIGate) trackerForBucket(bucket string) *BudgetTracker {
 		return g.extractTracker
 	case "quality":
 		return g.qualityTracker
+	case "chat":
+		return g.chatTracker
 	default:
 		return g.extractTracker // fallback
 	}

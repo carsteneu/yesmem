@@ -22,6 +22,9 @@ const (
 	ClassEnvironment  = engine.ClassEnvironment
 	ClassLimit        = engine.ClassLimit
 	ClassUnverifiable = engine.ClassUnverifiable
+	// ClassProfileMissing names the class of a claim whose changed files no
+	// language profile covers.
+	ClassProfileMissing = engine.ClassProfileMissing
 )
 
 // The verdict constructors are re-exported so a caller judges without
@@ -46,13 +49,21 @@ const (
 	ExitDefect = 5
 	// ExitLimit: strict mode with an exhausted budget.
 	ExitLimit = 6
+	// ExitProfileMissing: strict mode with a claim whose changed files no language
+	// profile covers. It is neither a defect nor "nothing proven": the report is
+	// right, and one catalog entry is missing.
+	ExitProfileMissing = 7
 )
 
 // allClasses lists every class so the summary shape does not depend on the
 // report.
-var allClasses = []Class{ClassNone, ClassDefect, ClassEnvironment, ClassLimit, ClassUnverifiable}
+var allClasses = []Class{ClassNone, ClassDefect, ClassEnvironment, ClassLimit, ClassUnverifiable, ClassProfileMissing}
 
 // Summarize counts the verdicts per status.
+//
+// A finding the verifier authored is not a claim the report made, so it is not
+// counted as one: ExitCode and Decide already ignore those kinds, and a summary
+// that counted them would tell a reader the report proved more than it did.
 func Summarize(verdicts []Verdict) map[Status]int {
 	summary := map[Status]int{
 		StatusConfirmed:    0,
@@ -60,6 +71,9 @@ func Summarize(verdicts []Verdict) map[Status]int {
 		StatusUnverifiable: 0,
 	}
 	for _, verdict := range verdicts {
+		if metaKinds[verdict.Kind] {
+			continue
+		}
 		summary[verdict.Status]++
 	}
 	return summary
@@ -84,7 +98,7 @@ func ClassSummary(verdicts []Verdict) map[Class]int {
 // proven" is never success, and strict mode reserves 0 for a fully proven
 // report.
 func ExitCode(verdicts []Verdict, strict bool) int {
-	var confirmed, unverifiable, refuted, defect, limit bool
+	var confirmed, unverifiable, refuted, defect, limit, profileMissing bool
 	for _, verdict := range verdicts {
 		switch verdict.Status {
 		case StatusConfirmed:
@@ -104,6 +118,8 @@ func ExitCode(verdicts []Verdict, strict bool) int {
 			defect = true
 		case ClassLimit:
 			limit = true
+		case ClassProfileMissing:
+			profileMissing = true
 		}
 	}
 
@@ -112,6 +128,12 @@ func ExitCode(verdicts []Verdict, strict bool) int {
 		return ExitRefuted
 	case defect:
 		return ExitDefect
+	case profileMissing:
+		// Its own code in both modes, ahead of the budget and the residue: the report
+		// is not at fault and there is exactly one thing to add. Outside strict mode a
+		// gap beside a proven claim would otherwise fall through to ExitOK, and one run
+		// would say "blocked" and "exit 0" at once.
+		return ExitProfileMissing
 	case strict && limit:
 		return ExitLimit
 	case !confirmed:

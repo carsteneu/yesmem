@@ -6,6 +6,7 @@ tags: [web, changelog, claude-code, fetch]
 scope: user
 tested: true
 auto_active: true
+expose: tool
 ---
 
 ## Purpose

@@ -32,12 +32,13 @@ func (p pauseSite) String() string { return p.file + "#" + p.fn }
 // The value is the justification the failure message prints, so an entry cannot
 // be added without writing down why.
 var yesloopPauseWhitelist = map[pauseSite]string{
-	{"done_delivery.go", "announceWithheldDONE"}:        "the DONE payload is withheld pending a verdict; the agent waits for it",
-	{"done_gate_verify.go", "escalateBlockedReport"}:    "third blocked round on the same DONE attempt; the gate cannot answer, the orchestrator decides",
-	{"done_gate_verify.go", "holdOnRunningPrecheck"}:    "the pre-check for this report is still running; the verdict decides",
-	{"done_gate_verify.go", "announceBlockedReport"}:    "a blocked verdict demands a correction; nothing may be delivered before it",
-	{"done_hold_watchdog.go", "escalateUndecidedHold"}:  "the DONE verdict stayed undecided past the window; the orchestrator decides",
-	{"yesloop_done_guard.go", "checkOneDoneGuardAgent"}: "the seven-phase contract is the DONE gate; a non-compliant report must not be delivered",
+	{"done_delivery.go", "holdWithheldDONE"}:               "the DONE was delivered under a withheld verdict; the attempt stays held until a verdict releases it",
+	{"done_delivery.go", "withholdDONEForRunningPrecheck"}: "the DONE was delivered while its pre-check runs; the payload is with the orchestrator and the verdict decides",
+	{"done_gate_verify.go", "escalateBlockedReport"}:       "third blocked round on the same DONE attempt; the gate cannot answer, the orchestrator decides",
+	{"done_gate_verify.go", "holdOnRunningPrecheck"}:       "the pre-check for this report is still running; the verdict decides",
+	{"done_gate_verify.go", "announceBlockedReport"}:       "a blocked verdict demands a correction before the agent is released again",
+	{"done_hold_watchdog.go", "escalateUndecidedHold"}:     "the DONE verdict stayed undecided past the window; the orchestrator decides",
+	{"yesloop_done_guard.go", "checkOneDoneGuardAgent"}:    "the seven-phase contract is the DONE gate; a non-compliant report must not be released",
 }
 
 // yesloopPausePending is the one pause that is neither a DONE path nor a nudge

@@ -25,7 +25,9 @@ A CAP.md file is a Markdown document with YAML frontmatter that defines a single
 <optional: SQL schema for persistent storage>
 ```
 
-Sections are parsed by position and heading name. Order is mandatory. Additional Markdown content outside these sections is ignored by parsers but preserved for human readers.
+Sections are identified by their `## <Name>` heading, case-sensitive. A file may carry them in any order: the daemon keeps the order it read and writes it back on export. Markdown outside these sections — the text before the first heading and any section the parser does not model — is preserved for human readers and travels with the cap: it is stored with the row and written back unchanged.
+
+Four sections are *modelled*: `## Purpose`, `## Scripts`, `## Database` and `## Actions`. Their content lives in fields of the cap row, and the export rebuilds them from those fields — `## Database` from the live schema, not from the text the file carried. A modelled section the file listed is written back even when its field is empty, so an empty `## Database` keeps saying "this cap is stateless".
 
 ## 1. Frontmatter
 
@@ -50,7 +52,14 @@ YAML block between `---` delimiters. Contains tool metadata.
 | `scope` | `"user"` \| `"project"` | `"user"` | Visibility scope. User-scoped caps are available everywhere; project-scoped only in that project. |
 | `tested` | boolean | `false` | Whether the handler has been verified working. |
 | `auto_active` | boolean | `false` | When true, tool is activated automatically at session start. |
+| `expose` | `"tool"` | unset | Publishes the cap's `kind: tool` scripts as MCP tools in the `yesmem_caps` server. Unset means the cap is not published: it stays reachable through `execute_cap`, the scheduler, and calls from other caps. `kind: handler` scripts never become tools, whatever this field says. |
 | `requires` | string[] | Auto-detected | Adapter primitives used by the script (e.g., `["store", "web"]`). |
+
+### Naming
+
+`name` must say what the cap does, not only what it does in general: `save_cap` refuses a **new** cap whose name is a bare verb or a generic noun (`deploy`, `test`, `run`, `check`, `build`, `sync`, `update`, `ping`, `probe`, `tool`, `helper`, `script`, `main`, `exec`, `execute`, `start`, `stop`, `status`, `install`, `setup`, `fetch`, `search`, `list`, `get`, `save`, `load`, `cleanup`) and suggests `<project-basename>_<name>`. Existing caps keep their names, and a CAP.md the installer imports is exempt — the rule is about what a caller invents.
+
+`scope` decides where a saved cap lives. A save without `scope` and without an explicit `project` edits the cap that already exists, in the binding it has: the caller's own project row if there is one, otherwise the project-independent row. A **new** name binds to the project the caller stands in (its session row, then the injected cwd) and is refused when neither names a project. `scope: user` is the explicit way to a cap that is the same in every project; an explicit `project` on an existing project-independent cap writes a deliberate project copy (which shadows the shared cap in that project and is logged). An ambiguous name — a project-independent cap and another project's row of the same name — answers with the project-independent row and leaves the foreign one untouched. A CAP.md says its own scope, and a scope-less file defaults to `user`.
 
 ### Runtime Detection
 
@@ -198,10 +207,21 @@ If a cap uses no persistent storage, include the heading with empty content. Thi
 ```
 ~/.claude/caps/
 └── <cap_name>/
-    └── CAP.md
+    ├── CAP.md
+    └── CAP.md.bak-v<N>      # written only before a rewrite that would lose text
 ```
 
 Each capability lives in its own directory. The directory name must match the `name` field in frontmatter.
+
+### The round trip, and the backup
+
+`CAP.md` is the document; the cap row is its edited form. Import reads the whole file — the modelled fields, the `## Purpose` text, the text before the first heading, and every other section (name plus text, in file order) — and the export writes all of it back. A change that touches only the prose is therefore an import, not a no-op.
+
+Before the export replaces a file it could not reproduce, it copies the old bytes to `CAP.md.bak-<label>` in the same directory: `v<N>` for the revision the file carried, `unparsed` when the file does not parse. The copy is owner-only (0600), the label gets a `-2`, `-3`… suffix when that name is taken, and the newest three copies are kept. If the copy cannot be written, the rewrite does not happen — the file and the row stay as they are and the next start retries.
+
+Two limits follow from the file being read back: the stored documentation is bounded at 1 MiB, and a line starting with `## ` is refused in the purpose, the preamble or an unmodelled section's text — it would read as a section boundary of its own.
+
+`save_cap` accepts `purpose` as a given/absent pair: omitted keeps the stored text, an explicit empty value clears it. The section list and the preamble are set by the file, not by the tool.
 
 ## Parsing Rules
 

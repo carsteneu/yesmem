@@ -26,26 +26,7 @@ func CalcCollapseCutoff(messages []any, keepRecent int, tokenFloor int, estimate
 	// separate top-level field, so messages[0] is in fact a user message).
 	// Skipped here so its bytes stay stable for the frozen-prefix cache;
 	// CollapseOldMessages does the one-time content blanking on collapse.
-	// A recent plain user message marks the start of the current turn: it is the
-	// instruction the model is working on, and the oversized rule must not
-	// collapse it. An older prompt does not define a current turn: in an agentic
-	// session every later user message is a tool_result, and from that prompt on
-	// there is nothing left to protect — the rule has to be able to reach a huge
-	// tool_result there, otherwise the collapse never gets below the budget.
-	recentWindowStart := n - keepRecent
-	currentTurnStart := n - 1
-	for i := n - 1; i >= 1; i-- {
-		msg, ok := messages[i].(map[string]any)
-		if !ok {
-			continue
-		}
-		if msg["role"] == "user" && !hasToolResultContent(msg["content"]) {
-			if i >= recentWindowStart {
-				currentTurnStart = i
-			}
-			break
-		}
-	}
+	currentTurnStart := currentTurnStartIndex(messages, keepRecent)
 
 	cutoff := -1
 	oversizedAt := -1
@@ -134,6 +115,149 @@ func CalcCollapseCutoff(messages []any, keepRecent int, tokenFloor int, estimate
 	}
 
 	return cutoff
+}
+
+// currentTurnStartIndex returns the index of the user message that starts the
+// turn the model is answering. A recent plain user message marks that start: it
+// is the instruction the model is working on. An older prompt does not define a
+// current turn: in an agentic session every later user message is a tool_result,
+// and from that prompt on there is nothing left to protect — the collapse has to
+// be able to reach a huge tool_result there, otherwise it never gets below the
+// budget. Returns n-1 when no such message is inside the keepRecent window.
+func currentTurnStartIndex(messages []any, keepRecent int) int {
+	n := len(messages)
+	recentWindowStart := n - keepRecent
+	start := n - 1
+	for i := n - 1; i >= 1; i-- {
+		msg, ok := messages[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		if msg["role"] == "user" && !hasToolResultContent(msg["content"]) {
+			if i >= recentWindowStart {
+				start = i
+			}
+			break
+		}
+	}
+	return start
+}
+
+// stubOversizedBlocks replaces an oversized message inside the window the budget
+// keeps with the stub form stubify uses. Without it the oversized rule in
+// CalcCollapseCutoff has only one answer — cut everything before and including
+// the block — which discards history the budget covers. With the block reduced to
+// its stub, the boundary walk decides on the real budget instead.
+//
+// The walk runs from the newest message and stops at the boundary, exactly like
+// CalcCollapseCutoff: a block older than that boundary is archived anyway, and
+// rewriting it would strip the archive of its record (CollapseOldMessages takes
+// its stats from the same array it later collapses).
+//
+// A block the stub cannot bring below the budget is left untouched (an image
+// block, for instance, or one whose deep_search hint is itself huge); the
+// oversized rule stays the fallback that gets such a payload under the budget.
+//
+// The result depends on content only, never on request counters or decay state:
+// the stub lands in the frozen prefix and has to stay byte-identical for
+// identical input.
+func stubOversizedBlocks(messages []any, keepRecent, budget int, estimate TokenEstimateFunc) int {
+	if budget <= 0 {
+		return 0
+	}
+	n := len(messages)
+	currentTurnStart := currentTurnStartIndex(messages, keepRecent)
+	var toolUseInfo map[string]string
+	stubbed, kept := 0, 0
+	for i := n - 1; i >= 1; i-- {
+		msg, ok := messages[i].(map[string]any)
+		if !ok {
+			kept += perMessageOverhead
+			if kept >= budget {
+				break
+			}
+			continue
+		}
+		tokens := estimateMessageContentTokens(msg, func(text string) int { return estimate(text) })
+		// Before the current turn only: the user message the model is answering
+		// right now is not history, and the block it points at is what the model
+		// needs to see.
+		if tokens >= budget && i < currentTurnStart {
+			if toolUseInfo == nil {
+				toolUseInfo = buildToolUseInfo(messages)
+			}
+			if size, ok := stubMessageInPlace(messages, i, toolUseInfo, estimate, budget); ok {
+				tokens = size
+				stubbed++
+
+				// Stub the other half of the tool pair with it. A stubbed block
+				// leaves a naked tool_use or orphan tool_result behind, and
+				// validateToolPairs answers that by dropping the result or
+				// inventing one.
+				role, _ := msg["role"].(string)
+				switch {
+				case role == "user" && hasToolResultContent(msg["content"]):
+					if partner, ok := messages[i-1].(map[string]any); ok && hasToolUseContent(partner["content"]) {
+						if _, ok := stubMessageInPlace(messages, i-1, toolUseInfo, estimate, budget); ok {
+							stubbed++
+						}
+					}
+				case role == "assistant" && hasToolUseContent(msg["content"]):
+					if i+1 < n {
+						if partner, ok := messages[i+1].(map[string]any); ok && hasToolResultContent(partner["content"]) {
+							partnerBefore := estimateMessageContentTokens(partner, func(text string) int { return estimate(text) })
+							if size, ok := stubMessageInPlace(messages, i+1, toolUseInfo, estimate, budget); ok {
+								stubbed++
+								// The partner sits behind us in this walk and is
+								// already counted.
+								kept -= partnerBefore - size
+							}
+						}
+					}
+				}
+			}
+		}
+		kept += tokens
+		if kept >= budget {
+			break
+		}
+	}
+	return stubbed
+}
+
+// stubMessageInPlace replaces messages[i]'s content with its stub form and
+// reports the message's size afterwards. The stub is applied only when the
+// message then lands below limit: a stub that leaves the block above the budget
+// this pass exists to reach changes nothing and costs the archive its record of
+// the message. A stub that drops every block leaves a marker behind — the API
+// rejects an empty content array.
+func stubMessageInPlace(messages []any, i int, toolUseInfo map[string]string, estimate TokenEstimateFunc, limit int) (int, bool) {
+	if i < 1 || i >= len(messages) {
+		return 0, false
+	}
+	msg, ok := messages[i].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	role, _ := msg["role"].(string)
+	content, wasStubbable := stubContent(msg["content"], role, 0, nil, toolUseInfo)
+	if !wasStubbable {
+		return 0, false
+	}
+	if blocks, isBlocks := content.([]any); isBlocks && len(blocks) == 0 {
+		content = []any{map[string]any{"type": "text", "text": "[…]"}}
+	}
+	stubbed := make(map[string]any, len(msg))
+	for k, v := range msg {
+		stubbed[k] = v
+	}
+	stubbed["content"] = content
+	size := estimateMessageContentTokens(stubbed, func(text string) int { return estimate(text) })
+	if size >= limit {
+		return 0, false
+	}
+	messages[i] = stubbed
+	return size, true
 }
 
 // CollapseOldMessages replaces all messages before cutoffIdx with a single

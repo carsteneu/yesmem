@@ -250,8 +250,8 @@ func TestLos38nProxyHealthBashReachesStoreUnderSetE(t *testing.T) {
 			if got.Data.Hours != tc.wantHours {
 				t.Errorf("hours = %v, want %v", got.Data.Hours, tc.wantHours)
 			}
-			if !strings.HasPrefix(got.Data.Summary, tc.wantState+": ") {
-				t.Errorf("summary = %q, want it to start with %q", got.Data.Summary, tc.wantState+": ")
+			if !strings.HasPrefix(got.Data.Summary, tc.wantState+" — ") {
+				t.Errorf("summary = %q, want it to start with %q", got.Data.Summary, tc.wantState+" — ")
 			}
 			// A branch that is skipped and one that runs leave the same report,
 			// so the alert case has to be checked at nc itself.
@@ -277,8 +277,8 @@ func TestLos38nProxyHealthBashKeepsItsCountersUnderSetE(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.report), &got); err != nil {
 		t.Fatalf("stored report is not valid JSON: %v\n%s", err, res.report)
 	}
-	// F1 is the fork line, K1 the successful ping, C0/1 the cache line.
-	for _, want := range []string{"F1", "K1", "C0/1"} {
+	// forks 1 is the fork line, pings 1 the successful warm ping, cache 0/1 the cache line.
+	for _, want := range []string{"forks 1,", "pings 1 (0 over 1k)", "cache 0/1,"} {
 		if !strings.Contains(got.Data.Summary, want) {
 			t.Errorf("summary = %q, want it to carry %q", got.Data.Summary, want)
 		}

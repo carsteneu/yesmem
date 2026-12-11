@@ -80,6 +80,8 @@ paths:
 
 agents:
   default_backend: claude
+  default_model: ""
+  enforce_model: false
 
 exclude_projects:
   - /home/testuser
@@ -87,6 +89,8 @@ exclude_projects:
 
 caps_dir: ""
 default_sandbox_profile: ""
+caps:
+  enforce_project_sandbox: false
 secrets_sanitization:
   enabled: false
 http:
@@ -273,6 +277,8 @@ paths:
 
 agents:
   default_backend: claude
+  default_model: ""
+  enforce_model: false
 
 exclude_projects:
   - /home/testuser
@@ -280,6 +286,8 @@ exclude_projects:
 
 caps_dir: ""
 default_sandbox_profile: ""
+caps:
+  enforce_project_sandbox: false
 secrets_sanitization:
   enabled: false
 http:
@@ -417,6 +425,8 @@ paths:
 
 agents:
   default_backend: claude
+  default_model: ""
+  enforce_model: false
 
 exclude_projects:
   - /home/testuser
@@ -424,6 +434,8 @@ exclude_projects:
 
 caps_dir: ""
 default_sandbox_profile: ""
+caps:
+  enforce_project_sandbox: false
 secrets_sanitization:
   enabled: false
 http:

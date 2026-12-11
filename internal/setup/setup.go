@@ -799,6 +799,17 @@ func executeSetup(home, dataDir, binaryPath, model, apiKey, provider, terminal s
 		return ensureCBMBinary(dataDir)
 	})
 
+	// 9c. Its daemon needs a unit as well: started by whichever client comes first, it has
+	// no version, no restart, and every scan without it pays the cold start.
+	if runtime.GOOS == "linux" {
+		withSpinner("Setting up the code graph daemon", func() (string, error) {
+			if _, err := EnsureCBMUnit(home, CBMBinaryPath(dataDir)); err != nil {
+				return "", err
+			}
+			return "systemd", nil
+		})
+	}
+
 	// 10. Auto-start service
 	if autoStart {
 		withSpinner("Setting up auto-start", func() (string, error) {
@@ -1244,7 +1255,8 @@ llm:
 done_verify:
   enabled: true
   model: ""
-  budget: 5m
+  budget: 20m
+  max_budget: 45m
   max_wait: 10m
 
 # --- Evolution ---
@@ -1648,6 +1660,15 @@ agents:
 
   # Default backend for spawned agents: claude or opencode
   default_backend: %s
+
+  # Model for spawned agents that pass no model. Set to the installation's
+  # standard model (provider-qualified or bare, e.g. "gateway/my-model").
+  # Empty = each backend's own CLI default (previous behavior).
+  default_model: ""
+
+  # Refuse spawn_agent calls whose model differs from default_model unless
+  # the caller passes model_override=true. Needs default_model to be set.
+  enforce_model: false
 
   # Terminal for showing yesmem-agents session output (viewer).
   # Falls back to terminal if empty.
@@ -2559,7 +2580,8 @@ func installBundledCaps(capsDir string, bundled capManifest) (int, []CapConflict
 		case !haveInstalled:
 			// Nothing on disk: fresh install, and the bundled body is tracked from
 			// here on.
-		case textutil.BodyDigest(existing) == bundledHash:
+		case textutil.BodyDigest(existing) == bundledHash ||
+			textutil.BodyDigestIgnoringExportArtifacts(existing) == textutil.BodyDigestIgnoringExportArtifacts(data):
 			// Same body, at most a different line-ending style: the digest ignores line
 			// endings and trailing newlines, so a CRLF checkout or a newline an editor
 			// added is not news. It keeps everything else, case and indentation
@@ -2567,6 +2589,14 @@ func installBundledCaps(capsDir string, bundled capManifest) (int, []CapConflict
 			// written, but the mode may need repairing (a CAP.md exported before
 			// YM-346 carries 0644) and a cap installed before this manifest existed
 			// is tracked from here on.
+			//
+			// The second comparison is the fourth provenance state: a save_cap
+			// through the daemon bumps version: and regenerates ## Database on
+			// disk without touching a script byte. That body descends from the
+			// bundle, so counting the two rewritten parts would report a
+			// conflict on every migrate for the rest of the installation's
+			// life. The stored provenance is still the full BodyDigest of the
+			// bundled body, recorded below exactly as before.
 			if chmodErr := capfile.RepairFileOwnerOnly(targetPath); chmodErr != nil {
 				log.Printf("setup: mode %s: %v", targetPath, chmodErr)
 			}

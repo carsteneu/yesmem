@@ -1,7 +1,7 @@
 ---
 name: cap_delete
-description: "Completely remove a saved capability from the stores: the learnings rows (cap + proposal categories) with their FK-cascade children (entities/actions/keywords/anticipated_queries/cluster_scores) + FTS + session_active_caps, then the cap_<name>__* data tables + cap_store_meta in the cap store. Every sqlite3 call runs with -bail and a __OK__ sentinel, so a SQL error aborts instead of half-applying, and stderr stays separate so the reason survives. Safety-checks knowledge_gaps.resolved_by before any write. Returns {cap_name, found, deleted:{learnings, data_tables}, notes?}. Does NOT remove the on-disk CAP.md (a disk-backed cap returns at the next daemon start) and does not touch scheduled_jobs. Input: {cap_name: string} matching [a-zA-Z][a-zA-Z0-9_]* (normalised to lower case). Irreversible."
-version: 549
+description: "Completely remove a saved capability from the stores: the learnings rows (cap + proposal categories) with their FK-cascade children (entities/actions/keywords/anticipated_queries/cluster_scores) + FTS + session_active_caps, then the cap_<name>__* data tables + cap_store_meta in the cap store, then the on-disk <capsDir>/<name>/ directory. Every sqlite3 call runs with -bail and a __OK__ sentinel, so a SQL error aborts instead of half-applying, and stderr stays separate so the reason survives. Safety-checks knowledge_gaps.resolved_by before any write. The directory is kept when another active cap row with the same name remains (the caps dir is shared by all projects), a symlinked cap dir is never followed, and a bundled cap carries a note that yesmem update reinstalls it. Returns {cap_name, found, deleted:{learnings, data_tables}, disk:{path, removed, error?}, notes?}. Does not touch scheduled_jobs. Input: {cap_name: string} matching [a-zA-Z][a-zA-Z0-9_]* (normalised to lower case). Irreversible."
+version: 550
 tags: [capability, maintenance, destructive]
 scope: user
 auto_active: true
@@ -51,11 +51,30 @@ Input: `{cap_name: string}` matching `[a-zA-Z][a-zA-Z0-9_]*`; it is lower-cased
 before use, because cap names are lower-case by construction
 (`storage.ValidateCapName`) and the table prefix match is case-sensitive.
 
-**Not covered — check these yourself after a delete:**
+**Disk stage (third store).** `<capsDir>/<name>/` is removed last, after both
+databases committed. `SyncCapsFromDisk` re-imports whatever is still there at the
+next daemon start, so leaving the file made a delete look permanent while the cap
+came back. `<capsDir>` is resolved the way the daemon resolves it
+(`config.CapsDirPath`): a `caps_dir:` entry in `<dataDir>/config.yaml` wins, else
+`<HOME>/.claude/caps`. Rules:
 
-- the `CAP.md` on disk under `<capsDir>/<name>/`. `SyncCapsFromDisk` runs at
-  every daemon start and re-imports it, so a disk-backed cap comes back. The
-  result carries a `note` naming the file when one is found.
+- the directory is only removed when no active (`superseded_by IS NULL`) cap row
+  with that name remains — asked *after* the delete, so a row written
+  concurrently by another session keeps the file. The check is a concurrency
+  guard: the learnings delete itself is name-global, so it already removes a row
+  another project holds (pre-existing behaviour, unchanged here).
+- a symlinked `<capsDir>/<name>` is never followed: the link is left in place and
+  the result says so.
+- a name listed in `<capsDir>/manifest.yaml` is a bundled cap
+  (`internal/capfile/manifest.go`: the installer keeps that provenance file next
+  to the installed caps), so `yesmem update` restores the body. The result then
+  carries a note saying exactly that; an unreadable manifest says that instead.
+- `rm` runs with `--` and the validated name only, and the target must still lie
+  under `<capsDir>`. A failed unlink is reported in `disk.error` and a note; the
+  databases stay deleted, so the caller learns that half of the delete happened.
+
+**Not covered — check this yourself after a delete:**
+
 - `scheduled_jobs` rows that reference the cap (`scheduled_jobs.cap_name`). Such
   a job keeps firing and logs `cap "<name>" not found` on every tick; disable or
   delete it yourself.
@@ -72,12 +91,56 @@ async ({cap_name}) => {
     return {error: 'cap_name must match [a-zA-Z][a-zA-Z0-9_]*'};
   }
   cap_name = cap_name.toLowerCase();
-  const capsDir = (await sh('echo $HOME')).trim() + '/.claude/caps';
-  const dir = (await sh('echo $HOME')).trim() + '/.claude/yesmem';
+  const home = (await sh('echo $HOME')).trim();
+  const dir = home + '/.claude/yesmem';
   const ydb = dir + '/yesmem.db';
   const capDbs = [dir + '/caps.db', dir + '/capabilities.db'];
 
   const isFile = async (p) => (await sh('[ -f "' + p + '" ] && echo yes || echo no')).trim() === 'yes';
+  const isDir = async (p) => (await sh('[ -d "' + p + '" ] && echo yes || echo no')).trim() === 'yes';
+  const isLink = async (p) => (await sh('[ -L "' + p + '" ] && echo yes || echo no')).trim() === 'yes';
+
+  // The daemon resolves the caps directory through config.CapsDirPath: a
+  // configured caps_dir wins, else <dataDir>/../caps. The literal default is the
+  // same path, but on an installation with caps_dir set the directory stage would
+  // otherwise remove nothing while SyncCapsFromDisk re-imports the real one.
+  const resolveCapsDir = async (homeDir, dataDirPath) => {
+    const fallback = homeDir + '/.claude/caps';
+    const cfg = dataDirPath + '/config.yaml';
+    if (!(await isFile(cfg))) return fallback;
+    let line = '';
+    try {
+      line = (await sh('grep -E \'^[[:space:]]*caps_dir:\' "' + cfg + '" | head -1')).trim();
+    } catch (e) {
+      return fallback;
+    }
+    if (!line) return fallback;
+    let v = line.replace(/^[^:]*:\s*/, '').replace(/^["']|["']$/g, '').trim();
+    if (!v) return fallback;
+    if (v === '~') v = homeDir;
+    else if (v.indexOf('~/') === 0) v = homeDir + v.slice(1);
+    else if (v.charAt(0) !== '/') v = homeDir + '/' + v;
+    return v.replace(/\/+$/, '');
+  };
+
+  // The installer keeps a provenance file next to the cap directories
+  // (internal/capfile/manifest.go), so a name listed in it is a bundled cap and
+  // `yesmem update` restores its body (InstallBundledCaps). cap_name is
+  // [a-zA-Z0-9_]* here, so the comparison needs no escaping. null means the file
+  // could not be read: the caller says so instead of claiming "not bundled".
+  const isBundledCap = async () => {
+    const mf = capsDir + '/manifest.yaml';
+    if (!(await isFile(mf))) return false;
+    let txt = '';
+    try {
+      txt = await sh('cat "' + mf + '"');
+    } catch (e) {
+      return null;
+    }
+    return txt.split('\n').some((l) => l.trim().replace(/^-\s*/, '').trim() === 'name: ' + cap_name);
+  };
+
+  const capsDir = await resolveCapsDir(home, dir);
 
   const tableNames = async (db) => {
     if (!(await isFile(db))) return [];
@@ -152,14 +215,76 @@ async ({cap_name}) => {
     return {error: 'cap store stage threw', detail: String(e && e.message ? e.message : e), partial: {learnings: ids, data_tables: dropped}};
   }
 
-  // The on-disk CAP.md is out of scope for deletion, but silence about it would
-  // make the delete look permanent when SyncCapsFromDisk will re-import it.
-  const diskCap = capsDir + '/' + cap_name + '/CAP.md';
-  if (await isFile(diskCap)) {
-    notes.push('CAP.md still on disk at ' + diskCap + ' — SyncCapsFromDisk re-imports it at the next daemon start; remove the file yourself');
+  // Third store: the on-disk cap. Asked AFTER the delete, so a row written
+  // concurrently by another session keeps the file, and the call is skipped
+  // entirely when the answer cannot be read. The row check is a concurrency
+  // guard: the learnings delete above is name-global (no project predicate), so a
+  // row of another project does not survive it either — what survives is a row
+  // written between the two statements.
+  const capDir = capsDir + '/' + cap_name;
+  const disk = {path: capDir, removed: false};
+
+  let remaining = [];
+  let guardFailed = null;
+  if (await isFile(ydb)) {
+    try {
+      // Same discipline as runTx: a sh() that returns stdout instead of throwing
+      // (see "Failure handling") leaves an empty result, which would read as
+      // "nothing left" and delete a directory another project still needs. The
+      // sentinel is the only proof the query ran to completion. project is
+      // nullable, so it is folded before concatenation — NULL || '#' drops the row
+      // from the output and would look exactly like "nothing left".
+      const out = await sh('sqlite3 -bail "' + ydb + '" "SELECT ifnull(project, \'\') || \'#\' || id FROM learnings WHERE substr(content, 1, ' + (cap_name.length + 2) + ') = \'' + cap_name + ' —\' AND category IN (\'cap\', \'capability\') AND superseded_by IS NULL; SELECT \'__GUARD_OK__\';"');
+      const lines = out.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+      if (lines[lines.length - 1] !== '__GUARD_OK__') {
+        throw new Error('the guard query produced no completion sentinel');
+      }
+      lines.pop();
+      remaining = lines;
+    } catch (e) {
+      guardFailed = String(e && e.message ? e.message : e);
+    }
   }
 
-  const result = {cap_name, found: ids.length > 0, deleted: {learnings: ids, data_tables: dropped}};
+  const present = (await isLink(capDir)) || (await isDir(capDir));
+  if (!present) {
+    // nothing on disk: the databases were the whole cap
+  } else if (guardFailed) {
+    notes.push('could not ask whether another active cap row remains (' + guardFailed + ') — the directory at ' + capDir + ' was kept');
+  } else if (remaining.length) {
+    notes.push('another active cap row with this name remains (' + remaining.join(', ') + ') — the directory at ' + capDir + ' was kept');
+  } else if (await isLink(capDir)) {
+    // rm on a symlink would unlink the link itself, but following it anywhere is
+    // the one thing this stage must never do.
+    notes.push('cap directory is a symlink — not followed, remove it yourself: ' + capDir);
+  } else if (capDir.indexOf(capsDir + '/') !== 0) {
+    // Belt and braces: the validated name cannot leave capsDir, and this keeps it
+    // that way if the rule above ever changes.
+    notes.push('refusing to remove ' + capDir + ': not inside ' + capsDir);
+  } else {
+    const bundled = await isBundledCap();
+    try {
+      await sh('rm -rf -- "' + capDir + '"');
+    } catch (e) {
+      disk.error = String(e && e.message ? e.message : e);
+    }
+    if (await isDir(capDir)) {
+      if (!disk.error) disk.error = 'directory still present after rm -rf';
+    } else {
+      disk.removed = true;
+    }
+    if (disk.removed && bundled === true) {
+      notes.push('cap is bundled — `yesmem update` reinstalls it');
+    }
+    if (disk.removed && bundled === null) {
+      notes.push('could not read ' + capsDir + '/manifest.yaml — unclear whether `yesmem update` reinstalls this cap');
+    }
+    if (disk.error) {
+      notes.push('could not remove the cap directory ' + capDir + ': ' + disk.error + ' — the databases are already cleaned');
+    }
+  }
+
+  const result = {cap_name, found: ids.length > 0, deleted: {learnings: ids, data_tables: dropped}, disk};
   if (notes.length) result.notes = notes;
   return result;
 }

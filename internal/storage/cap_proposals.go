@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/carsteneu/yesmem/internal/models"
+	"github.com/carsteneu/yesmem/internal/textutil"
 )
 
 // UpdateLearningCategoryAndContent flips a learning's category and rewrites
@@ -14,9 +15,10 @@ import (
 // reviewer note to the content (since models.Learning has no separate notes
 // column).
 func (s *Store) UpdateLearningCategoryAndContent(id int64, category, content string) error {
+	content = textutil.AnnotateToolParamNames(content)
 	res, err := s.db.Exec(
-		`UPDATE learnings SET category = ?, content = ? WHERE id = ?`,
-		category, content, id,
+		`UPDATE learnings SET category = ?, content = ?, content_hash = ? WHERE id = ?`,
+		category, content, textutil.ContentHash(content), id,
 	)
 	if err != nil {
 		return fmt.Errorf("update learning category: %w", err)

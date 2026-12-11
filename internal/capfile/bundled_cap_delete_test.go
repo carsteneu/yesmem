@@ -131,8 +131,11 @@ func TestCapDelete_NormalisesCapName(t *testing.T) {
 	if !strings.Contains(body, "found:") {
 		t.Error("cap_delete does not report whether a learnings row matched, so a missing cap looks like a success")
 	}
-	if !strings.Contains(body, "SyncCapsFromDisk") {
-		t.Error("cap_delete does not warn that a CAP.md left on disk is re-imported at the next daemon start")
+	// The cap used to warn that the CAP.md left on disk is re-imported; it now
+	// removes the directory instead. The intent (a deleted cap must not return at
+	// the next SyncCapsFromDisk) is the same, so the assertion moved to the removal.
+	if !strings.Contains(body, "rm -rf") {
+		t.Error("cap_delete does not remove the cap directory, so SyncCapsFromDisk re-imports the cap at the next daemon start")
 	}
 }
 

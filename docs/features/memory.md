@@ -45,7 +45,7 @@ Content-aware truncation reduces Pass 1 input before extraction.
 | `docs_search()` | BM25 + Vector hybrid (Reciprocal Rank Fusion) over doc_chunks | Framework docs, API references, semantic cross-language matching |
 
 ### Supersede chain resolution
-When hybrid_search hits a superseded learning, it automatically follows the supersede chain (max 10 hops) to return the active successor instead. Five sentinel values end a chain without a successor, and all five are dropped entirely (the row enters the redirect map but has no valid target):
+When hybrid_search hits a superseded learning, it automatically follows the supersede chain (max 10 hops) to return the active successor instead. Six sentinel values end a chain without a successor, and all six are dropped entirely (the row enters the redirect map but has no valid target):
 
 | `superseded_by` | Meaning |
 |---|---|
@@ -54,12 +54,13 @@ When hybrid_search hits a superseded learning, it automatically follows the supe
 | `-3` | Superseded by a re-extraction of the same session (`SupersededByReextract`) |
 | `-4` | Successor hard-deleted by a delete path (`SupersededByDeleted`). The row stays retired and is reported as *deleted predecessor*, apart from the superseded count: the edge names no learning, so this is a loss, not a replacement |
 | `0` | Substance-free row (`IsSubstanzlos` — fragment, JSON blob, code block, <4-word sentence) |
+| `-6` | Retired by the one-off, user-approved cleanup batches (July/August 2026) (`SupersededByLegacyCleanup`); a closed historical set |
 
 ### FTS5 Query Safety
 Search terms containing hyphens are automatically quoted to prevent FTS5 from interpreting them as column operators (e.g. "Multi-Agent" → `"Multi" "Agent"` instead of `column:Agent` SQL error).
 
 ### Session Cleanup
-Short, trivial sessions (< 6 messages) have their learnings automatically superseded on daemon startup via `SupersedeShortSessionLearnings`. Prevents noise from quick status checks or accidental sessions.
+Short, trivial sessions (< 6 messages) that have been quiet for 24 h have their auto-extracted learnings superseded on the daemon's extraction run; user-stated and agreed-upon learnings are spared.
 
 ---
 
@@ -103,10 +104,10 @@ Manually save knowledge via the MCP tool. Supports structured V2 metadata:
 | `context` | Why/when is this relevant? |
 | `domain` | `code`, `marketing`, `legal`, `finance`, `general` |
 | `task_type` | Only for `unfinished`: `task`, `idea`, `blocked`, `stale` |
-| `anticipated_queries` | 3-5 concrete search phrases for better vector retrieval |
+| `anticipated_queries` | 3-8 concrete search phrases for better vector retrieval |
 | `model` | Optional: exact model of the calling agent |
 
-**Pre-Admission Dedup:** Before inserting, `remember()` checks via TokenSimilarity (Jaccard ≥ 0.5) if a similar learning already exists. If yes: bumps `match_count` instead of creating a duplicate. Explicit `supersedes` calls bypass this check.
+**Pre-Admission Dedup:** Before inserting, `remember()` checks via TokenSimilarity (containment ≥ 0.5) if a similar learning already exists. If yes: bumps `match_count` instead of creating a duplicate. Explicit `supersedes` calls bypass this check.
 
 **Fresh Remember Injection:** `remember()` MCP returns the learning content as `tool_result`, making it immediately available in the conversation context. The proxy does not re-inject recent learns — the tool result already contains them. The `assemble.go` (OpenClaw/HTTP-API) path uses `pop_recent_remember` for non-MCP environments where `tool_result` feedback doesn't exist.
 
@@ -162,7 +163,7 @@ Each learning carries rich metadata for better retrieval:
 | `entities` | Affected files, systems, people (junction table) |
 | `actions` | Relevant commands/operations (junction table) |
 | `keywords` | Explicit search terms (junction table) |
-| `anticipated_queries` | 3-5 concrete search phrases for better vector retrieval (junction table) |
+| `anticipated_queries` | 3-8 concrete search phrases for better vector retrieval (junction table) |
 | `trigger_rule` | When should this knowledge activate |
 | `domain` | code / marketing / legal / finance / general |
 | `importance` | 1-5 scale (auto-assigned from source) |
@@ -181,7 +182,7 @@ When a session ends, the daemon runs a multi-pass LLM pipeline:
 - Extracts structured V2 learnings from chunks
 - All categories including `pivot_moment` (max 1-2 per session, only real direction changes)
 - V2 metadata: entities, actions, keywords, trigger_rule, domain, context
-- **Anticipated queries:** 3-5 concrete search phrases generated per learning for better vector retrieval
+- **Anticipated queries:** 3-8 concrete search phrases generated per learning for better vector retrieval
 - **Deadline parsing:** `trigger_rule: "deadline:YYYY-MM-DD"` auto-detected from user commitments ("bis Freitag", "ich mach das morgen") → sets `expires_at`. Current date injected into extraction prompt for relative→absolute conversion. Also works via manual `remember(trigger="deadline:...")`.
 
 **Phase 2.5 — Embedding** (sync, SSE)
@@ -195,6 +196,9 @@ When a session ends, the daemon runs a multi-pass LLM pipeline:
 
 **Phase 3.5 — Auto-Embed Remaining**
 - Embeds any learnings not yet embedded from previous phases
+
+**Phase 3.75 — Code Descriptions** (LLM — 1 Projekt pro Zyklus, aktivstes zuerst)
+- Generates code descriptions for the most active project per cycle
 
 **Phase 4 — Narrative Generation** (configurable model, default: Opus)
 - Session handover narratives with concrete line numbers, commit hashes, error quotes
@@ -246,7 +250,7 @@ All 4 action types are available in both inline (per-learning) and bulk (per-cat
 When `remember()` supersedes an existing learning, the correcting learning gets boosted as an "Unexpected Outcome" — the strongest learning signal:
 - `importance = max(old_importance, 4)`
 - `use_count = 1` (immediately marked as used)
-- `ebbinghaus_stability = 45 days` (instead of default 30)
+- `stability = 45` (statt Default 30)
 - Superseded learning gets `noise_count += 1`
 
 Corrections outrank the knowledge they replace immediately, not after several sessions.
@@ -265,7 +269,7 @@ trust_score = recall × source_multiplier × (importance / 3.0)  <!-- save_count
 |---|---|---|
 | Low | < 1.0 | Immediate supersede |
 | Medium | 1.0 – 3.0 | Supersede + logged warning |
-| High | ≥ 3.0 | `pending_confirmation` — old learning stays active until user confirms |
+| High | ≥ 3.0 | Supersede blocked — the old learning stays active and the contradiction is stored as a `contradicts` edge (`pending_confirmation` is retired) |
 
 **Temporal Validity:**
 - `valid_until` — when a learning stopped being true (set on supersede)
@@ -299,7 +303,7 @@ Each learning tracks 6 independent counters:
 | `fail_count` | Triggered error | Auto-escalation at ≥5 |
 | `noise_count` | Signal reflection: learning was irrelevant | Negative signal |
 
-**Why 5 counts:** Single `hit_count` conflated visibility with usefulness → zombie learnings that scored high just from being seen.
+**Why 6 counts:** Single `hit_count` conflated visibility with usefulness → zombie learnings that scored high just from being seen.
 
 #### Scoring Formula
 
@@ -397,7 +401,7 @@ YesMem maintains a `MEMORY.md` file per project that Claude Code loads automatic
 
 ### What it generates
 - A usage guide pointing Claude to `hybrid_search()`, `search()`, `deep_search()`, `query_facts()`, `expand_context()`, `remember()`, `get_session()`, `get_learnings()`, `related_to_file()`, `set_plan()`, `update_plan()`, `get_plan()`, `complete_plan()`
-- Injected below the `# --- YesMem Auto-Generated ---` marker
+- Injected below the `# --- YesMem Auto-Generated (do not edit below) ---` marker
 - User-written content above the marker is preserved
 
 ### Why no learning content
@@ -406,7 +410,7 @@ Early versions wrote Sackgassen, Patterns, Preferences, and Open Tasks directly 
 - Learnings are better served dynamically via briefing and associative context (scored, decayed, deduplicated)
 - Static snapshots in MEMORY.md became stale immediately after new extractions
 
-Triggered by `GenerateAllMemoryMDs()` via CLI commands (`yesmem claudemd`). Note: The `OnMutation` callback in the daemon handler is defined but not wired — runtime auto-generation does not currently happen.
+Wired in `newProductionHandler` via `wireMutationHook()`: every mutation triggers a debounced regeneration, one sweep in flight plus at most one follow-up. It can also be triggered from the CLI via `yesmem resolve-stale` and `yesmem resolve-check`; `yesmem claudemd` writes the separate ops file `.claude/yesmem-ops.md` instead.
 
 ### 5b. AGENTS.md Auto-Generation
 
@@ -474,9 +478,7 @@ Active expansion of archived/compacted conversation parts. Bridges stub/collapse
 ## 6. Knowledge Gaps & Self-Feedback
 
 ### Knowledge Gaps
-- `track_gap(topic, project?)` — record topics Claude couldn't answer
-- `resolve_gap(topic, learning_id?)` — mark gap as filled
-- `get_active_gaps(project?, limit?)` — show open gaps
+`track_gap`, `resolve_gap` and `get_active_gaps` are daemon RPC methods, not MCP tools — a session cannot call them.
 - Auto-resolve: when `remember()` content matches a gap topic, it's resolved
 - Gaps surface in briefing as "Themen ohne gespeicherte Erfahrung" with hit count and age
 
@@ -560,7 +562,7 @@ Forks don't fire on every turn. Gate conditions prevent waste:
 - **Absolute floor:** Hardcoded `minTotalTokens = 60000` — no fork of any kind fires below that context size
 - **Failure tracking:** After 3 consecutive failures, that fork type is disabled for the thread
 - **Per-session caps:** `max_forks_per_session` (default 50) and `max_cost_per_session` (default 5.0 USD)
-- **Quality filter:** Extracted learnings below a quality threshold are discarded. Importance scoring (0.0–1.0) and emotional_intensity are extracted alongside content to prioritize high-value insights.
+- **Quality filter:** Extracted learnings below a quality threshold are discarded. Importance (1–5) and emotional_intensity (0.0–1.0) are extracted together with the content, to prioritise the insights worth keeping.
 
 ### Session-Aware Reflection (v0.48)
 
@@ -610,7 +612,10 @@ ALTER TABLE learnings ADD COLUMN impact_count INTEGER DEFAULT 0;
 
 -- v0.49: fork coverage (dedup preparation)
 CREATE TABLE fork_coverage (
-    session_id TEXT, from_msg_idx INT, to_msg_idx INT, fork_index INT
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id   TEXT NOT NULL, from_msg_idx INTEGER NOT NULL,
+    to_msg_idx   INTEGER NOT NULL, fork_index INTEGER NOT NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 ```
 

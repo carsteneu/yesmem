@@ -22,6 +22,7 @@ import (
 
 	"github.com/carsteneu/yesmem/internal/channeltext"
 	"github.com/carsteneu/yesmem/internal/orchestrator"
+	"github.com/carsteneu/yesmem/internal/proxy"
 	"github.com/carsteneu/yesmem/internal/storage"
 )
 
@@ -171,6 +172,30 @@ func (h *Handler) handleSpawnAgent(params map[string]any) Response {
 		maxRestarts = 3
 	}
 	model, _ := params["model"].(string)
+	// agents.default_model: a spawn without a model inherits the machine's
+	// configured default, persisted on the row so respawn/resume keep it.
+	// agents.enforce_model: a spawn naming a different model is refused
+	// unless the caller explicitly overrides (model_override) — bare and
+	// provider-qualified spellings of the same model match via modelsMatch.
+	// The membership test is fixed (fail-closed): bare and provider-qualified
+	// spellings match only when both resolve identically through the
+	// provider map; an unresolved bare name matches only itself. The model
+	// string then reaches argv and is persisted without a per-backend pattern
+	// check: the bridge runs exec.Command (no shell), and classifyModelArg
+	// drops the leading-dash / control-char cases before argv construction.
+	modelOverride, _ := params["model_override"].(bool)
+	if resp, ok := h.checkSpawnModel(model); !ok {
+		return resp
+	}
+	if model == "" && h.agentDefaultModel != "" {
+		model = h.agentDefaultModel
+	} else if model != "" && h.agentEnforceModel && h.agentDefaultModel != "" && !modelOverride {
+		if !modelsMatch(model, h.agentDefaultModel, proxy.BuildModelProviderMapCached()) {
+			return errorResponse(fmt.Sprintf("model %q refused: agents.enforce_model is on and the enforced model is %q — pass model_override=true to spawn with a different model, or omit model", model, h.agentDefaultModel))
+		}
+	} else if modelOverride && model != "" && h.agentDefaultModel != "" && h.agentEnforceModel && !modelsMatch(model, h.agentDefaultModel, proxy.BuildModelProviderMapCached()) {
+		log.Printf("[spawn] model_override accepted for model %q (enforced %q, caller %s)", agentSpawnLabel(model), agentSpawnLabel(h.agentDefaultModel), agentSpawnLabel(callerSession))
+	}
 	theme, _ := params["theme"].(string)
 	workDir, _ := params["work_dir"].(string)
 	// A loop worktree that is gone is the shape of a merged section: its branch is in
@@ -190,8 +215,8 @@ func (h *Handler) handleSpawnAgent(params map[string]any) Response {
 		permissionKick = "" // ungültige Werte erben vom Config-Default
 	}
 	parentPid := callerPidParam(params)
-	// Read before the resolveSessionID fallback below: only an authoritative
-	// session id may select the caller's window.
+	// Read before identity resolution: only an authoritative session id may select
+	// the caller's window.
 	parentWindow := h.callerWindowFromParams(params)
 
 	// Auto-resolve caller session from MCP context if not explicitly set
@@ -348,14 +373,21 @@ func (h *Handler) handleSpawnAgent(params map[string]any) Response {
 		go h.spawnAgentProcess(id, sessionID, project, section, prompt, sockPath, workDir, backend, model, theme, maxTurns, parentPid, parentWindow, false)
 	}
 
-	return jsonResponse(map[string]any{
+	resp := map[string]any{
 		"id":         id,
 		"session_id": sessionID,
 		"project":    project,
 		"section":    section,
 		"backend":    backend,
 		"status":     "spawning",
-	})
+	}
+	if callerSession == "" {
+		// The agent's completion contract needs a target. Saying so is the honest
+		// alternative to guessing one: a guessed target delivers this agent's DONE
+		// to a foreign session (Learning #129767).
+		resp["warning"] = "caller session could not be identified: this agent's DONE will not be delivered — pass caller_session"
+	}
+	return jsonResponse(resp)
 }
 
 // handleOpenAgentTerminal starts a terminal agent session as a managed agent:
@@ -414,6 +446,17 @@ func (h *Handler) handleOpenAgentTerminal(params map[string]any) Response {
 		return errorResponse(fmt.Sprintf("project %q has no working directory: pass work_dir or an absolute project path", project))
 	}
 
+	// Defaulting for terminal agents mirrors handleSpawnAgent: the row
+	// carries the effective model (explicit param wins, otherwise
+	// agents.default_model), so a later resume/respawn stays consistent
+	// (5.3 F1). Enforcement validation runs through the same check.
+	openModel, _ := params["model"].(string)
+	if resp, ok := h.checkSpawnModel(openModel); !ok {
+		return resp
+	}
+	if openModel == "" {
+		openModel = h.agentDefaultModel
+	}
 	agent := storage.Agent{
 		ID:        id,
 		Project:   project,
@@ -422,6 +465,7 @@ func (h *Handler) handleOpenAgentTerminal(params map[string]any) Response {
 		Status:    "pending",
 		Backend:   backend,
 		WorkDir:   wd,
+		Model:     openModel,
 	}
 	if err := h.store.AgentCreate(agent); err != nil {
 		return errorResponse(fmt.Sprintf("create agent: %v", err))
@@ -455,7 +499,7 @@ func (h *Handler) handleOpenAgentTerminal(params map[string]any) Response {
 		return pathResp
 	}
 	if !h.disableAgentProcesses {
-		go h.spawnAgentProcess(id, agentSessionID, project, section, "", sockPath, wd, backend, "", "", 0, parentPid, parentWindow, sessionID != "")
+		go h.spawnAgentProcess(id, agentSessionID, project, section, "", sockPath, wd, backend, agent.Model, "", 0, parentPid, parentWindow, sessionID != "")
 	}
 	return jsonResponse(map[string]any{
 		"status":   "starting",
@@ -875,14 +919,13 @@ func callerPidParam(params map[string]any) int {
 }
 
 // callerWindowFromParams returns the terminal window of the caller, or "".
-// Only authoritative session ids are consulted; the global
-// active_session_opencode fallback of resolveSessionID is skipped because it
-// is last-writer-wins across sessions and would pick another session's
-// window. The per-call _session_id (injected by the MCP layer / opencode
-// plugin) says where the caller really is and wins. caller_session, the reply
-// target, is the fallback for callers without a window of their own, e.g. an
-// orchestrator agent behind the daemon's PTY bridge spawning on behalf of the
-// user's session.
+// Only authoritative session ids are consulted. The global active-session state
+// is no identity source anywhere in this package (Learning #129767): it is
+// last-writer-wins across sessions and would pick another session's window. The
+// per-call _session_id (injected by the MCP layer / opencode plugin) says where
+// the caller really is and wins. caller_session, the reply target, is the
+// fallback for callers without a window of their own, e.g. an orchestrator agent
+// behind the daemon's PTY bridge spawning on behalf of the user's session.
 func (h *Handler) callerWindowFromParams(params map[string]any) string {
 	// One window-manager call at most, and only if a window is registered.
 	var live map[string]LiveWindow
@@ -1102,18 +1145,9 @@ func (h *Handler) spawnAgentProcess(id, sessionID, project, section, prompt, soc
 					return
 				}
 			}
-			agentArgs = []string{
-				"resume", sessionID,
-				"--cd", workDir,
-				"--no-alt-screen",
-				"-c", fmt.Sprintf("approval_policy={granular={mcp_elicitations=true,sandbox_approval=true,rules=true,request_permissions=true,skill_approval=true}}"),
-			}
+			agentArgs = codexSpawnArgs(workDir, true, sessionID, model)
 		} else {
-			agentArgs = []string{
-				"--cd", workDir,
-				"--no-alt-screen",
-				"-c", fmt.Sprintf("approval_policy={granular={mcp_elicitations=true,sandbox_approval=true,rules=true,request_permissions=true,skill_approval=true}}"),
-			}
+			agentArgs = codexSpawnArgs(workDir, false, sessionID, model)
 		}
 	default: // "claude"
 		// Keep this switch in sync with agentBinaryName (heartbeat.go): the
@@ -1596,6 +1630,13 @@ func (h *Handler) handleRelayAgent(params map[string]any) Response {
 		return errorResponse(err.Error())
 	}
 
+	// The relay reached the agent, so whatever a DONE closed is now open again: the
+	// instruction is work the closed report does not describe. Reset only after the
+	// delivery succeeded — a relay that never arrived did not supersede anything. The
+	// caller travels into the log, because the reset clears an escalation and a round
+	// counter and the line is the only trace of who did that.
+	h.resetDONEAttempt(*agent, "relay from "+caller)
+
 	// A row the retired pauses left behind: the guards no longer stop an agent,
 	// but rows paused by the old code are still in the database and no layer
 	// watches a paused row, so a relay is the only thing that releases them.
@@ -1774,6 +1815,20 @@ func (h *Handler) handleStopAgent(params map[string]any) Response {
 	// process (C6) — the status is a claim about the past, the process check is
 	// about now, and signaling a recycled PID reaches a stranger.
 	verified := live && isAgentProcess(*agent)
+
+	// The session lives in the opencode server, not in this process, so it is
+	// stopped through the service API and before the process signals: the
+	// interrupt is what ends the turn, the signals only end the TUI. It runs for
+	// dormant rows too — a crashed agent can leave a session working — and it is
+	// not gated on the residual report, because ending the work is not a probe
+	// (the heartbeat stops agents every tick with _verify:false).
+	//
+	// It sits BELOW the identity check on purpose: isAgentProcess is the answer to
+	// "is that PID still this agent's process" and a stalled service must not push
+	// it seconds into the past.
+	sessionInterrupted := h.interruptAgentSession(context.Background(), stopInterruptResolver(), *agent)
+	interruptConfirmed := sessionInterrupted == true
+
 	graceful := false
 	injectPath := h.agentInjectPath(agent.ID)
 	if verified && injectPath != "" && agent.Backend != "codex" {
@@ -1828,9 +1883,12 @@ func (h *Handler) handleStopAgent(params map[string]any) Response {
 	//
 	// What the verification costs a caller that keeps it, worst case: the 3s inject
 	// dial, the 300ms exit grace, the 1s window below plus the 1s kill grace, the
-	// service discovery (up to its own 1s budget, internal/opencode) and the 1.5s
-	// probe — about 7.8s. That is the price of an honest answer on an interactive
-	// stop, and it is why the guards do not pay it.
+	// service discovery (up to its own 1s budget, internal/opencode), the 1.5s
+	// probe and the 1.5s interrupt above — about 9.3s. That is the price of an
+	// honest answer on an interactive stop, and it is why the guards do not pay the
+	// report. The session interrupt is NOT part of the report and runs on every
+	// path, guards included: it is the stop itself, and it costs at most its own
+	// 1.5s plus the same bounded discovery probe every other opencode call pays.
 	verify := !stopVerificationSkipped(params)
 	signalled := verified && agent.PID > 0
 	if signalled {
@@ -1867,7 +1925,7 @@ func (h *Handler) handleStopAgent(params map[string]any) Response {
 	if verify {
 		processGone = agentProcessGone(*agent)
 		sessionActive = h.agentSessionStillWorking(*agent, requestedAt)
-		residual = h.stopResidual(*agent, signalled, processGone, sessionActive)
+		residual = h.stopResidual(*agent, signalled, processGone, sessionActive, interruptConfirmed)
 		if residual != "" {
 			// Kept in the "stopped: <reason>" shape every other stop writer uses,
 			// so a reader that strips the prefix still finds a reason.
@@ -1881,6 +1939,18 @@ func (h *Handler) handleStopAgent(params map[string]any) Response {
 		}
 	}
 
+	// The interrupt's failure has to reach the row, not only the reply: the
+	// heartbeat's stops read nothing but resp.Error, so a session left running
+	// would look exactly like a clean stop.
+	if msg, ok := sessionInterrupted.(string); ok {
+		note := "session interrupt failed: " + strings.TrimPrefix(msg, "error: ")
+		if stopReason == "stopped" {
+			stopReason = "stopped: " + note
+		} else {
+			stopReason += "; " + note
+		}
+	}
+
 	// The write is a compare-and-set on the PID this decision was made on: the
 	// relaunch goroutine binds a process after its own "spawning" write, and a stop
 	// that read the row before that bind would otherwise erase the binding and leave
@@ -1890,7 +1960,13 @@ func (h *Handler) handleStopAgent(params map[string]any) Response {
 		return errorResponse(fmt.Sprintf("stop agent: %v", err))
 	}
 	if !written {
-		return errorResponse(fmt.Sprintf("agent %s is changing under the stop (its pid moved twice) — retry stop_agent", agent.ID))
+		// The interrupt is irreversible and already happened, so the refusal has to
+		// say so: a caller that retries knows the session it read is stopped.
+		interruptedNote := ""
+		if interruptConfirmed {
+			interruptedNote = " (its opencode session was already interrupted)"
+		}
+		return errorResponse(fmt.Sprintf("agent %s is changing under the stop (its pid moved twice) — retry stop_agent%s", agent.ID, interruptedNote))
 	}
 
 	// Cascade: stop all child agents in the supervision tree. The cascade closes
@@ -1916,6 +1992,9 @@ func (h *Handler) handleStopAgent(params map[string]any) Response {
 		"status":   "stopped",
 		"agent_id": agent.ID,
 		"section":  agent.Section,
+	}
+	if sessionInterrupted != nil {
+		response["session_interrupted"] = sessionInterrupted
 	}
 	if verify {
 		response["process_gone"] = processGone
@@ -1969,7 +2048,9 @@ func (h *Handler) agentSessionStillWorking(agent storage.Agent, since time.Time)
 		log.Printf("[stop_agent] agent %s (%s) session read failed: %v", safeAgentText(agent.ID), safeAgentText(agent.Section), err)
 		return "unknown"
 	}
-	if activity.Since > 0 {
+	if activity.Since > activity.Aborted {
+		// Turns that settled as aborted are not work: they are exactly what the
+		// interrupt just did to the session it stopped.
 		return "yes"
 	}
 	// An open turn means the model is writing right now only while the turn is
@@ -1993,7 +2074,7 @@ func (h *Handler) agentSessionStillWorking(agent storage.Agent, since time.Time)
 // rests. It is the text half of process_gone/session_active, and it ends up in the
 // row and in the reply, so it names the concrete holder of the PID and the session
 // rather than just the fact.
-func (h *Handler) stopResidual(agent storage.Agent, signalled, processGone bool, sessionActive string) string {
+func (h *Handler) stopResidual(agent storage.Agent, signalled, processGone bool, sessionActive string, interrupted bool) string {
 	var parts []string
 	if !processGone && agent.PID > 0 {
 		if signalled {
@@ -2003,7 +2084,14 @@ func (h *Handler) stopResidual(agent storage.Agent, signalled, processGone bool,
 		}
 	}
 	if sessionActive == "yes" {
-		parts = append(parts, fmt.Sprintf("backend session %s produced a turn after the stop, so the work continues outside the row", safeAgentText(agent.OpencodeSessionID)))
+		if interrupted {
+			// The service confirmed the interrupt, so a turn afterwards is not a
+			// race with the stop: the work is running somewhere this row does not
+			// describe.
+			parts = append(parts, fmt.Sprintf("backend session %s was interrupted and produced a turn afterwards, so the work continues outside the row", safeAgentText(agent.OpencodeSessionID)))
+		} else {
+			parts = append(parts, fmt.Sprintf("backend session %s produced a turn after the stop, so the work continues outside the row", safeAgentText(agent.OpencodeSessionID)))
+		}
 	}
 	return strings.Join(parts, "; ")
 }
@@ -2015,6 +2103,11 @@ func (h *Handler) stopResidual(agent storage.Agent, signalled, processGone bool,
 // not verify as the agent's own process is left alone.
 func (h *Handler) endCascadedProcesses(stopped []storage.Agent) {
 	var signalled []storage.Agent
+	// One service lookup for the whole cascade; each child gets its own bounded
+	// call under one pass cap.
+	resolveInterrupt := stopInterruptResolver()
+	interruptPassCtx, cancelInterrupts := stopInterruptPassContext()
+	defer cancelInterrupts()
 	for i := range stopped {
 		a := &stopped[i]
 		// The socket files are removed HERE for every closed child, not left to its
@@ -2025,6 +2118,10 @@ func (h *Handler) endCascadedProcesses(stopped []storage.Agent) {
 		if a.SockPath != "" {
 			h.removeAgentSocketFiles(a.ID)
 		}
+		// A closed child row whose opencode session keeps working is the YM-66
+		// shape again, one level down: the session lives in the server, so the
+		// cascade has to interrupt it before it signals the process.
+		h.interruptAgentSession(interruptPassCtx, resolveInterrupt, *a)
 		if isAgentProcess(*a) {
 			// The signal ends the process; its own exit tail removes the socket
 			// files of the id once it is gone.
@@ -2289,6 +2386,18 @@ const stopAllPause = 250 * time.Millisecond
 // worth more than a shared budget that would report "unknown" for the majority.
 // stop_all_agents is not in isFastMCPMethod, so a caller with a short deadline may
 // give up while the rows are already being written.
+// stopAllInterruptible widens the statuses stop_all_agents closes by the dormant
+// ones. A dormant row is left open here on purpose, but its opencode session can
+// still be working — the case handleStopAgent's dormant branch exists for — and a
+// project-wide teardown that skipped it would leave exactly that session behind.
+func stopAllInterruptible(status string) bool {
+	switch status {
+	case "running", "paused", "spawning", "pending", "error", "crashed", "respawn_claimed":
+		return true
+	}
+	return false
+}
+
 func (h *Handler) handleStopAllAgents(params map[string]any) Response {
 	project, _ := params["project"].(string)
 	if project == "" {
@@ -2309,12 +2418,27 @@ func (h *Handler) handleStopAllAgents(params map[string]any) Response {
 		signalled   bool
 		signalledAt time.Time
 		baseReason  string
+		interrupted any
 	}
 	var targets []stopAllTarget
 
 	stopped := 0
 	var signalled []storage.Agent
+	// One service lookup for the whole pass. The per-session budget stays per stop
+	// (the loop sleeps stopAllPause between targets, so a per-session budget cannot
+	// be shared), and the pass itself is capped so a stalled service cannot cost
+	// 1.5s per row of a long list.
+	resolveInterrupt := stopInterruptResolver()
+	interruptPassCtx, cancelInterruptPass := stopInterruptPassContext()
+	defer cancelInterruptPass()
 	for i, a := range agents {
+		// The session is interrupted before the status gate: a dormant row (error,
+		// crashed, respawn_claimed) is not closed by this call, but its session can
+		// still be working. Rows that are not closed here are not reported.
+		var sessionInterrupted any
+		if stopAllInterruptible(a.Status) {
+			sessionInterrupted = h.interruptAgentSession(interruptPassCtx, resolveInterrupt, a)
+		}
 		if a.Status != "running" && a.Status != "paused" && a.Status != "spawning" && a.Status != "pending" {
 			continue
 		}
@@ -2382,6 +2506,7 @@ func (h *Handler) handleStopAllAgents(params map[string]any) Response {
 			signalled:   verified && a.PID > 0,
 			signalledAt: signalledAt,
 			baseReason:  baseReason,
+			interrupted: sessionInterrupted,
 		})
 
 		// Pause between stops: the next surface teardown must be processed
@@ -2416,18 +2541,31 @@ func (h *Handler) handleStopAllAgents(params map[string]any) Response {
 		a := target.agent
 		processGone := agentProcessGone(a)
 		sessionActive := h.agentSessionStillWorking(a, target.signalledAt)
-		residual := h.stopResidual(a, target.signalled, processGone, sessionActive)
+		residual := h.stopResidual(a, target.signalled, processGone, sessionActive, target.interrupted == true)
+		// A failed interrupt belongs in the row for the same reason as in the single
+		// stop: _verify:false callers never read the reply beyond resp.Error.
+		reason := residual
+		if msg, ok := target.interrupted.(string); ok {
+			note := "session interrupt failed: " + strings.TrimPrefix(msg, "error: ")
+			if reason == "" {
+				reason = note
+			} else {
+				reason += "; " + note
+			}
+		}
 		stopReason := target.baseReason
-		if residual != "" {
+		if reason != "" {
 			// Same shape as handleStopAgent: "stopped: <reason>" when the row had
 			// nothing else to say, otherwise appended to the existing reason.
 			if stopReason == "stopped" {
-				stopReason = "stopped: " + residual
+				stopReason = "stopped: " + reason
 			} else {
-				stopReason += "; " + residual
+				stopReason += "; " + reason
 			}
-			log.Printf("[stop_all_agents] agent %s (%s) is closed but not resting: %s",
-				safeAgentText(a.ID), safeAgentText(a.Section), residual)
+			if residual != "" {
+				log.Printf("[stop_all_agents] agent %s (%s) is closed but not resting: %s",
+					safeAgentText(a.ID), safeAgentText(a.Section), residual)
+			}
 			// The row was closed with the signal; the residual is appended only if
 			// the row is still the one this run wrote. A resume or a later stop that
 			// moved it wins (compare-and-set on status + progress), and the answer
@@ -2443,6 +2581,9 @@ func (h *Handler) handleStopAllAgents(params map[string]any) Response {
 			"section":        a.Section,
 			"process_gone":   processGone,
 			"session_active": sessionActive,
+		}
+		if target.interrupted != nil {
+			report["session_interrupted"] = target.interrupted
 		}
 		if residual != "" {
 			report["residual"] = residual
@@ -2587,6 +2728,10 @@ func (h *Handler) handleResumeAgent(params map[string]any) Response {
 		"error":       "",
 		"stopped_at":  "",
 	}
+	// A resume after a DONE is the orchestrator reopening the case: the report the
+	// agent closed is not what it is being started for.
+	// (The reset runs below, once the row has moved: a resume that fails after this
+	// point must not have closed the agent's attempt already.)
 	// Persist an explicitly passed backend session id so spawnAgentProcess's
 	// resume branch (which prefers the stored dedicated column) uses it. The
 	// opencode column is written by the guarded binder rather than the generic
@@ -2619,6 +2764,11 @@ func (h *Handler) handleResumeAgent(params map[string]any) Response {
 			return errorResponse(fmt.Sprintf("resume agent: record work dir: %v", err))
 		}
 	}
+	// The row has moved and every step that can still refuse the resume is behind us,
+	// so the agent's closed attempt can be dropped now. (The spawn below is
+	// fire-and-forget; a spawn that fails is recorded on the row by the bridge, and a
+	// closed attempt costs a new report, not a released one.)
+	h.resetDONEAttempt(*agent, "resume")
 	// claude resumes via the session-id CLI arg; an explicit session wins.
 	resumeSession := agent.SessionID
 	if agent.Backend == "claude" && explicitSession != "" {
@@ -2695,6 +2845,7 @@ func (h *Handler) bootstrapOpencodeResume(sessionID, workDir, project string, pa
 		Status:    "pending",
 		Backend:   "opencode",
 		WorkDir:   workDir,
+		Model:     h.agentDefaultModel,
 	}
 	if err := h.store.AgentCreate(agent); err != nil {
 		return errorResponse(fmt.Sprintf("create agent: %v", err))
@@ -2714,7 +2865,7 @@ func (h *Handler) bootstrapOpencodeResume(sessionID, workDir, project string, pa
 		if pathResp.Error != "" {
 			return pathResp
 		}
-		go h.spawnAgentProcess(id, agent.SessionID, project, section, "", sockPath, workDir, "opencode", "", "", 0, parentPid, parentWindow, true)
+		go h.spawnAgentProcess(id, agent.SessionID, project, section, "", sockPath, workDir, "opencode", h.agentDefaultModel, "", 0, parentPid, parentWindow, true)
 	}
 	return jsonResponse(map[string]any{
 		"status":       "resuming",
@@ -2740,7 +2891,7 @@ func (h *Handler) handleUpdateAgentStatus(params map[string]any) Response {
 		}
 	}
 	if id == "" {
-		return errorResponse("id or session_id required")
+		return errorResponse(callerIdentityUnknown("session_id"))
 	}
 	if phase == "" {
 		return errorResponse("nothing to update")

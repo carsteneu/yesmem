@@ -6,6 +6,7 @@ tags: [reddit, fetch, search, research]
 requires: [store]
 scope: user
 auto_active: true
+expose: tool
 ---
 
 ## Purpose

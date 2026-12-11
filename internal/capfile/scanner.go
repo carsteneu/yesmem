@@ -21,7 +21,7 @@ func CheckDirName(dirName, capName string) error {
 // default. Callers that know the directory is project-bound use
 // ScanDirectoryWithScope.
 func ScanDirectory(dir string) ([]CapFile, []error) {
-	return ScanDirectoryWithScope(dir, "user")
+	return ScanDirectoryWithOptions(dir, Options{DefaultScope: "user"})
 }
 
 // ScanDirectoryWithScope is ScanDirectory with an explicit default for CAP.md
@@ -32,6 +32,12 @@ func ScanDirectory(dir string) ([]CapFile, []error) {
 //
 // defaultScope must be "user" or "project".
 func ScanDirectoryWithScope(dir, defaultScope string) ([]CapFile, []error) {
+	return ScanDirectoryWithOptions(dir, Options{DefaultScope: defaultScope})
+}
+
+// ScanDirectoryWithOptions is ScanDirectory with the caller's policies, passed
+// through to ParseWithOptions.
+func ScanDirectoryWithOptions(dir string, opts Options) ([]CapFile, []error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -60,7 +66,7 @@ func ScanDirectoryWithScope(dir, defaultScope string) ([]CapFile, []error) {
 			errs = append(errs, fmt.Errorf("read %s: %w", capPath, err))
 			continue
 		}
-		cf, err := ParseWithDefaultScope(data, defaultScope)
+		cf, err := ParseWithOptions(data, opts)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("parse %s: %w", capPath, err))
 			continue
@@ -76,14 +82,22 @@ func ScanDirectoryWithScope(dir, defaultScope string) ([]CapFile, []error) {
 }
 
 func ScanAll(userDir, projectDir string) ([]CapFile, []error) {
+	return ScanAllWithOptions(userDir, projectDir, false)
+}
+
+// ScanAllWithOptions is ScanAll with the project-scope sandbox lock decided by
+// the caller (config caps.enforce_project_sandbox). Only the lock is a
+// parameter: the scope defaults follow from the directory, the user directory
+// reading as "user" and the project directory as "project".
+func ScanAllWithOptions(userDir, projectDir string, enforceProjectSandbox bool) ([]CapFile, []error) {
 	var allCaps []CapFile
 	var allErrs []error
 
-	caps, errs := ScanDirectoryWithScope(userDir, "user")
+	caps, errs := ScanDirectoryWithOptions(userDir, Options{DefaultScope: "user", EnforceProjectSandbox: enforceProjectSandbox})
 	allCaps = append(allCaps, caps...)
 	allErrs = append(allErrs, errs...)
 
-	caps, errs = ScanDirectoryWithScope(projectDir, "project")
+	caps, errs = ScanDirectoryWithOptions(projectDir, Options{DefaultScope: "project", EnforceProjectSandbox: enforceProjectSandbox})
 	allCaps = append(allCaps, caps...)
 	allErrs = append(allErrs, errs...)
 

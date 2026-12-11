@@ -189,8 +189,8 @@ func TestLos38qProxyHealthCountersCannotRunCommands(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.report), &got); err != nil {
 		t.Fatalf("stored report is not valid JSON: %v\n%s", err, res.report)
 	}
-	if !strings.Contains(got.Data.Summary, "A0(") {
-		t.Errorf("summary = %q, want the rejected counter to read as A0", got.Data.Summary)
+	if !strings.Contains(got.Data.Summary, "api 0 (") {
+		t.Errorf("summary = %q, want the rejected counter to read as zero api errors", got.Data.Summary)
 	}
 	// A counter that had to be rejected means the parse broke. For a health
 	// monitor healthy is the one verdict that must not come out of a broken
@@ -210,7 +210,7 @@ func TestLos38qProxyHealthCountersCannotRunCommands(t *testing.T) {
 // error), a padded value is still its value, and anything that is not a counter
 // cannot reach the arithmetic at all. The value sits in FORK_COUNT and the
 // keepalive count is non-zero, so the status rules do not answer instead of the
-// gate: a non-zero TOTAL_OTHER with K0 is degraded on its own.
+// gate: a non-zero TOTAL_OTHER with no warm ping is degraded on its own.
 func TestLos38qProxyHealthCounterNormalisation(t *testing.T) {
 	const rest = " 1 0 0 0 0 0 0 0 0 0"
 	cases := []struct {
@@ -219,12 +219,12 @@ func TestLos38qProxyHealthCounterNormalisation(t *testing.T) {
 		wantStatus string
 		wantToken  string
 	}{
-		{name: "leading zeros", value: "002", wantStatus: "healthy", wantToken: " F2 "},
-		{name: "octal escape", value: "08", wantStatus: "healthy", wantToken: " F8 "},
-		{name: "padded value", value: "0000000000000000005", wantStatus: "healthy", wantToken: " F5 "},
-		{name: "nineteen digits", value: "1234567890123456789", wantStatus: "degraded", wantToken: " F0 "},
-		{name: "overlong padding", value: strings.Repeat("0", 24) + "5", wantStatus: "degraded", wantToken: " F0 "},
-		{name: "not a number", value: "abc", wantStatus: "degraded", wantToken: " F0 "},
+		{name: "leading zeros", value: "002", wantStatus: "healthy", wantToken: "forks 2,"},
+		{name: "octal escape", value: "08", wantStatus: "healthy", wantToken: "forks 8,"},
+		{name: "padded value", value: "0000000000000000005", wantStatus: "healthy", wantToken: "forks 5,"},
+		{name: "nineteen digits", value: "1234567890123456789", wantStatus: "degraded", wantToken: "forks 0,"},
+		{name: "overlong padding", value: strings.Repeat("0", 24) + "5", wantStatus: "degraded", wantToken: "forks 0,"},
+		{name: "not a number", value: "abc", wantStatus: "degraded", wantToken: "forks 0,"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

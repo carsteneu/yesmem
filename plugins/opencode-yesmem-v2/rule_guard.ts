@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
+import { conversationStore, entryLabel, MAX_CONVERSATION_LINE_CHARS } from "./conversation"
 import { debugLog } from "./log"
 import type { YesMemRPC } from "./rpc"
 import { isSkillInstalled } from "./skill_whitelist"
@@ -88,10 +89,19 @@ const EVENT_CACHE_TTL_MS = 5000
 // models in the Anthropic ladder, plus its 3s model-list fetch. The bound sits above that sum so a slow
 // endpoint is a PASS with a reason from the core, not a truncated RPC the adapter has to report.
 const GUARD_RPC_TIMEOUT_MS = 40000
-// The same cap the core applies to the harness addendum: a longer context would be cut there anyway.
+// The plugin's own bound for the rule guard's context. The core's cap (internal/guard/rules.go) is larger, so
+// this is the tighter of the two and the one that decides here.
 const MAX_CONTEXT_CHARS = 4000
-const MAX_CONVERSATION_LINES = 6
-const MAX_CONVERSATION_LINE_CHARS = 500
+// How much of the requirement the intent note may read. The note is the one line in this prompt that argues
+// for yielding a rule, and it read a 500-character line before the capture became per session and uncapped:
+// text that a repository or a pasted issue contributes ("we should push the release") is not an instruction,
+// so the note keeps its old reach while the requirement itself still travels whole.
+const MAX_INTENT_CHARS = 500
+// Room kept for the fixed notes (intent, test file, branch). They are small and enforcement-relevant — a test
+// file must not be BLOCKed, a feature branch must not be suggested again — and a spawn prompt of several KB
+// would otherwise push exactly them off the tail. The requirement is bounded to leave them their room.
+const NOTE_RESERVE_CHARS = 1000
+const MAX_REQUIREMENT_CHARS = MAX_CONTEXT_CHARS - NOTE_RESERVE_CHARS
 const MAX_LOG_EXCERPT_CHARS = 300
 const MAX_VIOLATION_CHARS = 1000
 
@@ -218,48 +228,50 @@ export interface ToolResultEvent {
 export function ruleGuard(rpc: YesMemRPC, directory: string) {
   let gitBranch = ""
   let branchLoaded = false
-  let recentConversation: string[] = []
+  // Per session: one instance serves every session of a location (index.ts:44), and a review of the live log
+  // showed one session's turn steering another session's verdict (#128348).
+  const conversation = conversationStore()
   let lastModel = ""
   const suggestions = new Map<string, { suggestion: string; level: string }>()
   // Calls the guard could not judge: the reason travels with the tool result, because a tool that
   // cannot be blocked would otherwise pass without anyone noticing the guard was down (YM-410).
   const notices = new Map<string, string>()
 
-  /** Read-only capture of the recent conversation for the guard context. */
-  function capture(messages: ReadonlyArray<any>) {
-    try {
-      const collected: string[] = []
-      for (let i = messages.length - 1; i >= 0 && collected.length < MAX_CONVERSATION_LINES; i--) {
-        const message = messages[i]
-        const role = message?.role
-        if (role !== "user" && role !== "assistant") continue
-        const parts = message?.content
-        if (!Array.isArray(parts)) continue
-        const text = parts
-          .filter((part: any) => part?.type === "text" && part.text)
-          .map((part: any) => part.text)
-          .join("\n")
-        if (text) collected.unshift(`[${role}]: ${text.substring(0, MAX_CONVERSATION_LINE_CHARS)}`)
-      }
-      if (collected.length > 0) recentConversation = collected
-    } catch {}
+  /** Read-only capture of this session's recent conversation and its calls, for the guard context. */
+  function capture(messages: ReadonlyArray<any>, sessionID?: string) {
+    conversation.capture(messages, sessionID)
   }
 
   /**
    * The harness's addendum: what the daemon has no view of. The call itself travels in `tool_input`, so it
    * is not repeated here.
+   *
+   * Order is priority, because the core cuts this string from the tail: the requirement, the fixed notes,
+   * then the variable history. The requirement is bounded so the notes always fit.
    */
-  function buildContext(toolName: string, args: Record<string, any>, filePath: string): string {
+  function buildContext(toolName: string, args: Record<string, any>, filePath: string, sessionID?: string): string {
     const parts: string[] = []
-    if (recentConversation.length > 0) {
-      parts.push(`Recent conversation:\n${recentConversation.join("\n")}`)
-      const lastUser = recentConversation.filter((line) => line.startsWith("[user]:")).pop() || ""
-      if (detectUserIntent(lastUser, toolName, args)) {
+    const captured = conversation.entries(sessionID)
+    const requirement = [...captured].reverse().find((entry) => entry.role === "user")
+    if (requirement) {
+      const text =
+        requirement.text.length > MAX_REQUIREMENT_CHARS
+          ? requirement.text.substring(0, MAX_REQUIREMENT_CHARS) + "…"
+          : requirement.text
+      const line = `[user]: ${text}`
+      parts.push(line)
+      if (detectUserIntent(line.substring(0, MAX_INTENT_CHARS), toolName, args)) {
         parts.push(
           `NOTE: The user explicitly requested this action. Rules about user-decision (auto-commit, deployment, destructive ops) should yield to explicit user instruction.`,
         )
       }
+    } else if (captured.some((entry) => entry.role === "peer")) {
+      // An agent's or the daemon's message is not a user decision and never relaxes a rule. Saying so keeps the
+      // absence readable: a silent gap looks like a requirement the guard failed to find (29./30.11.2026).
+      parts.push("[user]: no message from the user in the recent turns")
     }
+    // The fixed notes follow the requirement and precede the variable parts: they are the ones a long turn
+    // must not be able to cut away.
     if (filePath && filePath.endsWith("_test.go")) {
       parts.push(
         `NOTE: This is a test file ("_test.go"). Writing test files before implementation IS TDD-compliant — do not BLOCK under TDD/test-first rules.`,
@@ -267,6 +279,15 @@ export function ruleGuard(rpc: YesMemRPC, directory: string) {
     }
     const branchNote = featureBranchNote(gitBranch).trim()
     if (branchNote) parts.push(branchNote)
+    // The calls of the turn, so a suggestion is not a call the agent has already made.
+    const calls = captured.filter((entry) => entry.role === "tool")
+    if (calls.length > 0) {
+      parts.push(`Recent tool calls:\n${calls.map((entry) => `[tool]: ${entry.text}`).join("\n")}`)
+    }
+    const history = captured
+      .filter((entry) => entry !== requirement && entry.role !== "tool")
+      .map((entry) => `[${entryLabel(entry.role)}]: ${entry.text.substring(0, MAX_CONVERSATION_LINE_CHARS)}`)
+    if (history.length > 0) parts.push(`Recent conversation:\n${history.join("\n")}`)
     return parts.join("\n").substring(0, MAX_CONTEXT_CHARS)
   }
 
@@ -282,7 +303,7 @@ export function ruleGuard(rpc: YesMemRPC, directory: string) {
   ): Promise<GuardDecision> {
     const now = Date.now()
     for (const [key, entry] of eventCache) if (now - entry.ts >= EVENT_CACHE_TTL_MS) eventCache.delete(key)
-    const context = buildContext(toolName, args, filePath)
+    const context = buildContext(toolName, args, filePath, sessionID)
     const cacheKey = eventKey(toolName, args, context, directory, sessionID || "")
     // The verdict depends on the session (the deletion gate answers from a per-session refusal counter), so a
     // call without a session id is never answered from the cache.
@@ -341,7 +362,9 @@ export function ruleGuard(rpc: YesMemRPC, directory: string) {
       // A shell call has no file target: its arguments are a command, so a `path`-shaped field it happens
       // to carry must not excuse the call from the guard (the doc exemption and the two filename skips
       // below all key on this value).
-      const filePath = toolName === "shell" ? "" : args?.filePath || args?.file_path || args?.path || ""
+      // `path` is the key opencode's own tools execute on; the other two are a model's spelling and may
+      // name a different file than the call mutates, so they decide only when `path` is absent.
+      const filePath = toolName === "shell" ? "" : args?.path || args?.filePath || args?.file_path || ""
       if (filePath && (filePath.endsWith("RULES.md") || filePath.endsWith("rule_guard.ts"))) return
 
       const docExtensions = /\.(md|txt|rst|pdf)(\*|$|,)/

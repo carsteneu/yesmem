@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -83,7 +85,7 @@ func (s *CBMScanner) Scan(rootDir string) (*ScanResult, error) {
 	rootDir = ResolveScanRoot(rootDir)
 
 	if isBlacklistedPath(rootDir) {
-		return nil, fmt.Errorf("cbm: directory %q is blacklisted (too large or system path)", rootDir)
+		return nil, stateError(ErrUnscannable, "directory %q is blacklisted (too large or system path)", rootDir)
 	}
 
 	bin := s.bin
@@ -108,7 +110,7 @@ func (s *CBMScanner) Scan(rootDir string) (*ScanResult, error) {
 		// never indexed (a worktree without its own index), so the failure is
 		// attributed to that directory instead of the repository (DT27 / YM-4).
 		if CBMIndexPath(rootDir) == "" {
-			return nil, fmt.Errorf("cbm: project %q not indexed (no CBM database for %q): %w", project, rootDir, err)
+			return nil, stateError(ErrNotIndexed, "project %q not indexed (no CBM database for %q): %v", project, rootDir, err)
 		}
 		return nil, fmt.Errorf("query files: %w", err)
 	}
@@ -116,7 +118,7 @@ func (s *CBMScanner) Scan(rootDir string) (*ScanResult, error) {
 		if s.ensureIndex != nil {
 			s.ensureIndex(rootDir)
 		}
-		return nil, fmt.Errorf("cbm: project %q not indexed (background indexing triggered)", project)
+		return nil, stateError(ErrNotIndexed, "project %q not indexed (background indexing triggered)", project)
 	}
 
 	// CBM labels some files as Module instead of File (inconsistent).
@@ -308,33 +310,110 @@ func cbmProjectArgOK(s string) bool {
 	return s != "" && !strings.HasPrefix(s, "-")
 }
 
-// cbmQuery executes a Cypher query via codebase-memory-mcp CLI and returns rows.
+// cbmQuery executes a Cypher query via codebase-memory-mcp CLI and returns all rows.
+//
+// 0.12.1 answers one page and says there is more: has_more, truncation_reason
+// page_limit (200 rows) or output_budget, next_offset. Reading only the first page is
+// silent data loss — a 2167-file repo scanned as 227 files and 24 symbols on
+// 2026-11-13. The walk follows next_offset to the end; each page carries its own
+// reference table, so every page is parsed on its own.
 func cbmQuery(bin, project, cypher string) ([][]interface{}, error) {
 	if !cbmProjectArgOK(project) {
 		return nil, fmt.Errorf("cbm cli: unusable project name %q", project)
 	}
 
+	var all [][]interface{}
+	offset := 0
+	for page := 0; page < cbmQueryMaxPages; page++ {
+		text, err := cbmQueryPage(bin, project, cypher, offset)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := parseQueryTable(text)
+		if err != nil {
+			return nil, fmt.Errorf("parse query response: %w", err)
+		}
+		all = append(all, rows...)
+
+		next, more := cbmNextPage(text)
+		if !more {
+			return all, nil
+		}
+		offset = next
+	}
+	log.Printf("cbm: paging stopped after %d pages (%d rows); the query pages further", cbmQueryMaxPages, len(all))
+	return all, nil
+}
+
+// cbmQueryMaxPages bounds the walk: at 200 rows a page this is 100k rows, far beyond
+// what any query here selects, and it keeps a broken trailer from looping forever.
+const cbmQueryMaxPages = 500
+
+// cbmQueryPage runs one page of a query.
+//
+// The page size is the round-trip count: the default 200 rows needed eleven calls for a
+// 2167-file repo (270 s for a scan). --max-output-tokens raises the row budget at the
+// same cost per call — measured on the signature query: 200 rows in 540 ms, 10253 in
+// 1673 ms, 14848 (the whole set) in 1648 ms. 0.10.x knows neither flag, so the binary is
+// asked once and the answer kept.
+func cbmQueryPage(bin, project, cypher string, offset int) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cbmQueryTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, bin, "cli", "query_graph", "--project", project, "--query", cypher, "--json")
+	args := []string{"cli", "query_graph", "--project", project, "--query", cypher, "--json"}
+	if cbmKnowsOutputBudget(bin) {
+		args = append(args, "--max-rows", "20000", "--max-output-tokens", "500000")
+	}
+	if offset > 0 {
+		args = append(args, "--offset", strconv.Itoa(offset))
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("cbm cli: %w%s", err, stderrSuffix(stderr.String()))
+		return "", fmt.Errorf("cbm cli: %w%s", err, stderrSuffix(stderr.String()))
 	}
+	return parseCBMResponse(stdout.Bytes())
+}
 
-	text, err := parseCBMResponse(stdout.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	rows, err := parseQueryTable(text)
-	if err != nil {
-		return nil, fmt.Errorf("parse query response: %w", err)
-	}
+// cbmFlagSupport caches, per binary, whether it knows the paging flags.
+var cbmFlagSupport sync.Map
 
-	return rows, nil
+// cbmKnowsOutputBudget reports whether the binary accepts --max-output-tokens (0.12.x).
+// Asking once is cheaper than failing a scan on an unknown flag, and an installation
+// that has not run the upgrade path keeps working.
+func cbmKnowsOutputBudget(bin string) bool {
+	if cached, ok := cbmFlagSupport.Load(bin); ok {
+		return cached.(bool)
+	}
+	supported := false
+	if out, err := exec.Command(bin, "cli", "query_graph", "--help").Output(); err == nil {
+		supported = strings.Contains(string(out), "--max-output-tokens")
+	}
+	cbmFlagSupport.Store(bin, supported)
+	return supported
+}
+
+// cbmNextPage reads the paging trailer. A page that claims more without naming an
+// offset would loop forever, so that case ends the walk.
+func cbmNextPage(text string) (next int, more bool) {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "has_more: true" {
+			more = true
+			continue
+		}
+		if value, found := strings.CutPrefix(line, "next_offset:"); found {
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+				next = n
+			}
+		}
+	}
+	if !more || next <= 0 {
+		return 0, false
+	}
+	return next, true
 }
 
 // cbmProjectName converts a directory path to the codebase-memory-mcp project name

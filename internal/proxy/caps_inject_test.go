@@ -793,7 +793,11 @@ func TestInjectCapabilitiesTurnImpl_GlobalCapsIncludedInActiveCaps(t *testing.T)
 	}
 }
 
-func TestInjectCapabilitiesTurnImpl_EmptyMatchedCapSkipsInject(t *testing.T) {
+// An unmatched shape is now the build-a-cap case, not a silent skip: the hint
+// names the shape and says save_cap is the move. (Until 09.12.2026 this test
+// asserted the opposite — an empty matched_cap produced no injection at all,
+// which made "build a cap for this" unreachable.)
+func TestInjectCapabilitiesTurnImpl_EmptyMatchedCapProposesBuildingACap(t *testing.T) {
 	capsRaw := json.RawMessage(`[{"id":1,"project":"alpha","source":"user_stated","meta":{"cap_name":"reddit_fetch","cap_description":"R","cap_scripts":[]}}]`)
 	suggRaw := json.RawMessage(`{"pattern":{"id":99,"project":"alpha","shape_hash":"abc","first_cmd_example":"x","matched_cap":"","count":7,"dismiss_count":0}}`)
 
@@ -815,12 +819,12 @@ func TestInjectCapabilitiesTurnImpl_EmptyMatchedCapSkipsInject(t *testing.T) {
 	}
 	msgs := req["messages"].([]any)
 	last := msgs[len(msgs)-1].(map[string]any)
-	if last["content"] != "untouched" {
-		t.Errorf("expected last content untouched, got: %v", last["content"])
-	}
 	content, _ := last["content"].(string)
-	if strings.Contains(content, "unknown") || strings.Contains(content, "<system-reminder>") {
-		t.Errorf("empty matched_cap leaked into prompt: %s", content)
+	if !strings.Contains(content, "save_cap") {
+		t.Errorf("an unmatched shape did not propose building a cap: %s", content)
+	}
+	if !strings.Contains(content, "untouched") {
+		t.Errorf("the user text was replaced instead of extended: %s", content)
 	}
 }
 

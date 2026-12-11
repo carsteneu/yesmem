@@ -2,6 +2,7 @@ package claimtypes
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -63,6 +64,45 @@ func (s changedScope) note() string {
 		return ""
 	}
 	return " (" + strings.Join(parts, "; ") + ")"
+}
+
+// uncoveredVerdict is the answer for a quality claim whose changed files no
+// language profile covers.
+//
+// It is not a defect of the report: the report is right about what changed, and
+// the missing piece is a language entry the agent can add — from the catalog or
+// by writing a profile and proving it. The reason names the files with their
+// extension, because the extension is what an entry has to declare.
+func (s changedScope) uncoveredVerdict(what string) *engine.Verdict {
+	if len(s.ignored) == 0 {
+		return nil
+	}
+	// Only the uncovered files decide whether this is a profile gap. A diff that is
+	// test files plus one uncovered document is still the report's defect: the
+	// verifier had the language and there was nothing to judge, which is exactly what
+	// the report asserted. A gap would hand the agent a language to add for a file
+	// the claim was never about.
+	if len(s.tests) > 0 {
+		return nil
+	}
+	named := make([]string, 0, len(s.ignored))
+	for _, name := range s.ignored {
+		extension := filepath.Ext(name)
+		if extension == "" {
+			// "LICENSE ()" is a rendering nobody can act on.
+			extension = "no extension"
+		}
+		named = append(named, fmt.Sprintf("%s (%s)", engine.DisplayName(name), extension))
+	}
+	verdict := engine.Unverifiable(fmt.Sprintf(
+		"no language profile covers: %s; there is nothing to %s. "+
+			"If these files are code of a language the catalog does not know: add the language to the "+
+			"language catalog or to %s and prove it with `yesmem verify-claims --prove`. "+
+			"If no changed file is code (documentation, data, a manifest): the quality marker has "+
+			"nothing to %s here, so drop it from the report instead of adding a language",
+		strings.Join(named, ", "), what, ProfilePath, what)).
+		WithClass(engine.ClassProfileMissing)
+	return &verdict
 }
 
 func displayList(names []string) string {

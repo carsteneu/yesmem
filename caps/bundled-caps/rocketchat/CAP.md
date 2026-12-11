@@ -6,6 +6,7 @@ tags: [rocketchat, bot, messaging, chat]
 requires: [store]
 scope: user
 auto_active: true
+expose: tool
 ---
 
 ## Purpose

@@ -197,8 +197,9 @@ func TestScanAll_ProjectDirScopeLessCapIsProjectScoped(t *testing.T) {
 	}
 }
 
-// The same scope-less file with sandbox=none must be refused: loading it as a
-// project-agnostic, unsandboxed cap is exactly the gap E8 reported.
+// The same scope-less file with sandbox=none must be refused while the lock is
+// on: loading it as a project-agnostic, unsandboxed cap is exactly the gap E8
+// reported. The off case is covered in sandbox_lock_switch_test.go.
 func TestScanAll_ProjectDirScopeLessSandboxNoneIsRefused(t *testing.T) {
 	userDir := t.TempDir()
 	projDir := t.TempDir()
@@ -210,7 +211,7 @@ func TestScanAll_ProjectDirScopeLessSandboxNoneIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	caps, errs := ScanAll(userDir, projDir)
+	caps, errs := ScanAllWithOptions(userDir, projDir, true)
 	if len(caps) != 0 {
 		t.Fatalf("a scope-less project-dir cap with sandbox=none must not load, got %d caps", len(caps))
 	}

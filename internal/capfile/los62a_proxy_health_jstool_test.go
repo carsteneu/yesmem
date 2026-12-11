@@ -66,7 +66,7 @@ console.log(JSON.stringify(out));
 			t.Fatalf("write proxy log: %v", err)
 		}
 		cmd := exec.Command(node, module)
-		cmd.Env = append(os.Environ(),
+		cmd.Env = append(envWithoutNodePreload(),
 			"PATH="+bin+":"+os.Getenv("PATH"),
 			"LOS62A_PROXY_LOG="+proxyPath,
 			"LOS62A_DAEMON_LOG="+daemonPath,

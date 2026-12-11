@@ -13,7 +13,7 @@ func TestLos35eWriteCapToDiskRejectsATraversalName(t *testing.T) {
 	base := t.TempDir()
 	outside := filepath.Join(filepath.Dir(base), "los35e_escaped")
 
-	err := WriteCapToDisk(los35eWriterCap("../../los35e_escaped"), "", base, nil, ProfileStandard)
+	err := WriteCapToDisk(los35eWriterCap("../../los35e_escaped"), "", base, nil, ProfileStandard, false)
 	if err == nil {
 		t.Fatal("WriteCapToDisk accepted a traversal-shaped cap name")
 	}
@@ -23,7 +23,7 @@ func TestLos35eWriteCapToDiskRejectsATraversalName(t *testing.T) {
 }
 
 func TestLos35eWriteCapToDiskRejectsARelativeBaseDir(t *testing.T) {
-	if err := WriteCapToDisk(los35eWriterCap("los35e_relative"), "", "caps", nil, ProfileStandard); err == nil {
+	if err := WriteCapToDisk(los35eWriterCap("los35e_relative"), "", "caps", nil, ProfileStandard, false); err == nil {
 		t.Fatal("WriteCapToDisk accepted a relative caps dir, it resolves against the daemon cwd")
 	}
 }
@@ -34,7 +34,7 @@ func TestLos35eWriteCapToDiskRejectsARelativeBaseDir(t *testing.T) {
 func TestLos35eWriteCapToDiskRepairsALeafDirMode(t *testing.T) {
 	base := t.TempDir()
 	meta := los35eWriterCap("los35e_mode_repair")
-	if err := WriteCapToDisk(meta, "", base, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", base, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("first write: %v", err)
 	}
 	dir := filepath.Join(base, meta.Name)
@@ -42,7 +42,7 @@ func TestLos35eWriteCapToDiskRepairsALeafDirMode(t *testing.T) {
 		t.Fatalf("chmod dir: %v", err)
 	}
 
-	if err := WriteCapToDisk(meta, "", base, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", base, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("second write: %v", err)
 	}
 

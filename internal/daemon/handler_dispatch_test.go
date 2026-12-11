@@ -834,9 +834,6 @@ func TestResolveProjectParam_GlobalActiveSessionNotTrusted(t *testing.T) {
 
 	// Set the global active session to /proj/b/shared (simulates a
 	// different session having been active recently).
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "sess-/proj/b/shared"
-	h.activeSessionMu.Unlock()
 
 	// Caller has no PID mapping and no explicit _session_id.
 	// The request for short "shared" MUST remain ambiguous —

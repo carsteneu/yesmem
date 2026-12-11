@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/carsteneu/yesmem/caps"
 	"github.com/carsteneu/yesmem/internal/capfile"
 	"github.com/carsteneu/yesmem/internal/textutil"
 )
@@ -112,6 +113,17 @@ func TestLos64bLineEndingsAndTrailingNewlinesAreNoChange(t *testing.T) {
 	}
 }
 
+// los64bCutCaps are the caps whose bundle was cut from the body the previous
+// release shipped, so their entry names that body and not their own. That entry is
+// what turns the delivery into an update instead of a conflict (see
+// caps_expose_install_test.go, which checks the exact hash for the expose cut). A
+// cut is a deliberate act: a new one extends this list together with its digest.
+var los64bCutCaps = map[string]bool{
+	"cap_collect": true, "cap_search": true, "cap_save_analysis": true,
+	"changelog_check": true, "chrome_headless": true, "proxy_health": true,
+	"reddit": true, "telegram": true, "rocketchat": true,
+}
+
 // The shipped manifest is what protects a cap that already sits in an installation.
 // Its hashes have to be built with the digest the installer compares, otherwise
 // every cap in the bundle reads as a divergent body on the first run after the
@@ -127,9 +139,31 @@ func TestLos64bShippedManifestIsDerivedFromTheBundledBodies(t *testing.T) {
 	}
 	for _, entry := range manifest.Caps {
 		body := los64aBundledBody(t, entry.Name)
-		if want := textutil.BodyDigest(body); entry.DerivedFromHash != want {
+		want := textutil.BodyDigest(body)
+		if los64bCutCaps[entry.Name] {
+			if entry.DerivedFromHash == want {
+				t.Errorf("%s: derived_from_hash is the digest of its own body, so the entry claims nothing and an installation holding the previous release's body cannot be updated",
+					entry.Name)
+			}
+			continue
+		}
+		if entry.DerivedFromHash != want {
 			t.Errorf("%s: derived_from_hash = %s, want the body digest %s (the manifest was not regenerated after the digest changed)",
 				entry.Name, entry.DerivedFromHash, want)
+		}
+	}
+	// The other direction: a cap shipping without an entry reads as untracked on
+	// every installation and can never be updated.
+	dirs, err := caps.BundledCaps.ReadDir("bundled-caps")
+	if err != nil {
+		t.Fatalf("read bundled caps: %v", err)
+	}
+	for _, dir := range dirs {
+		if !dir.IsDir() {
+			continue
+		}
+		if manifest.Find(dir.Name()) == nil {
+			t.Errorf("%s ships without a provenance entry", dir.Name())
 		}
 	}
 }

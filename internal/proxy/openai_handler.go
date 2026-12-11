@@ -65,22 +65,7 @@ func (s *Server) handleOpenAICompletions(w http.ResponseWriter, r *http.Request)
 
 	// Persist active opencode session so whoami can resolve it.
 	// OpenCode has no hooks — the proxy is the only source of session identity.
-	if ocSessionID != "" {
-		s.queryDaemon("set_proxy_state", map[string]any{
-			"key":   "active_session_opencode",
-			"value": "opencode:" + ocSessionID,
-		})
-		// Deterministische Instanz-Identität: Peer-Socket → PID → register_pid.
-		// Füllt pidMap/PID-Files, damit resolveSessionID nicht auf den globalen
-		// Last-Writer-Wins-Fallback zurückfällt (siehe Learning #89986).
-		if pid := peerSessionPID(s.cfg.ListenAddr, r.RemoteAddr); pid > 0 {
-			s.queryDaemon("register_pid", map[string]any{
-				"session_id":   "opencode:" + ocSessionID,
-				"pid":          float64(pid),
-				"source_agent": "opencode",
-			})
-		}
-	}
+	s.trackOpencodeSessionIdentity(r, ocSessionID)
 
 	// Non-interactive requests (CLI tools, extraction pipeline) have no session headers.
 	// Skip the entire proxy pipeline — no MCP calls, no associative context, no system blocks.
@@ -101,25 +86,16 @@ func (s *Server) handleOpenAICompletions(w http.ResponseWriter, r *http.Request)
 	} else {
 		// Replace default OpenCode system prompt with custom template (if enabled and loaded)
 		if s.cfg.CustomSystemPrompt.EnabledOpenCode && s.customSystemPrompt != nil {
-			skillBlock := extractSkillBlock(anthReq)
-			workDir := extractWorkingDirectory(anthReq)
-			tplCtx := buildSystemContext(buildSystemContextOpts{
-				WorkingDir:       workDir,
-				ModelID:          ctx.Model,
-				ModelDisplayName: modelDisplayName(ctx.Model),
-				HostAgentName:    "OpenCode",
-			})
-			tpl := s.resolveSystemTemplateForDir(workDir, ctx.Model)
-			if tpl == nil {
-				tpl = s.customSystemPrompt
-			}
-			filled := fillSystemTemplate(tpl, tplCtx)
-			filled = append(filled, []byte(skillBlock)...)
-			replaceFirstSystemBlock(anthReq, string(filled))
-			s.logger.Printf("%s %sCUSTOM-SYSTEM: applied (%d bytes, skillBlock=%d)%s",
-				fmtReq(reqIdx, s.version), colorGreen, len(filled), len(skillBlock), colorReset)
-			if skillBlock == "" {
+			codeModeBroken := codeModeSectionLooksBroken(anthReq)
+			total, codeMode, skill := s.applyOpenCodeSystemPrompt(anthReq, ctx.Model)
+			s.logger.Printf("%s %sCUSTOM-SYSTEM: applied (%d bytes, skillBlock=%d, codeModeBlock=%d)%s",
+				fmtReq(reqIdx, s.version), colorGreen, total, skill, codeMode, colorReset)
+			if skill == 0 {
 				s.logger.Printf("%s %sCUSTOM-SYSTEM: no <available_skills> found in original prompt%s",
+					fmtReq(reqIdx, s.version), colorOrange, colorReset)
+			}
+			if codeModeBroken {
+				s.logger.Printf("%s %sCUSTOM-SYSTEM: Code Mode is mentioned but no section was found — rendering changed, catalog dropped%s",
 					fmtReq(reqIdx, s.version), colorOrange, colorReset)
 			}
 		}
@@ -156,5 +132,5 @@ func (s *Server) handleOpenAICompletions(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "marshal: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.forwardOpenAIWithTracking(w, r, outBody, reqIdx, ctx.ToolUseIDs, daemonProject(ctx.Project, ctx.ProjectDir), ctx.ThreadID, ctx.EstimatedTokens, ctx.MessageCount, ctx.Subagent, chatCompletionsParser{})
+	s.forwardOpenAIWithTracking(w, r, outBody, reqIdx, ctx.ToolUseIDs, daemonProject(ctx.Project, ctx.ProjectDir), ctx.ThreadID, ctx.EstimatedTokens, ctx.MessageCount, ctx.Subagent, ctx.SawtoothCollapsed, chatCompletionsParser{})
 }

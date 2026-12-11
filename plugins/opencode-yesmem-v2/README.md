@@ -17,12 +17,14 @@ call sites.
 | `rpc.ts` | port of v1 `rpc.ts` | Daemon client (transport rewritten, see Deviations). |
 | `types.ts` | copy of v1 `types.ts` | `RPCResponse`. |
 | `context.ts` | port of v1 `context.ts` | Per-call session/cwd context for `yesmem_*` tools. |
+| `param_hint.ts` | new (v2) | When `edit`, `write` or `read` dies on `oldString`/`newString`/`path` being missing — opencode's builtin repair hook has already deleted the model's Claude Code spellings — appends the canonical names to the error in `execute.after`. Renaming is impossible: the repair hook runs first and the plugin never sees the keys. |
 | `code_nav.ts` | port of v1 `code_nav.ts` | Shell/read navigation guard on files the YesMem index covers; honours `code_nav_mode` (`block`, `nudge`, `off`), delivering the `nudge` hint through `execute.after`. |
 | `rule_guard.ts` | port of v1 `rule_guard.ts` | Pre-tool rule check as an adapter over the daemon RPC `guard_check`: event wiring, context, rendering of BLOCK/SUGGEST/UNAVAILABLE. No model, no transport, no rules loading of its own. |
 | `failure_learn.ts` | port of v1 `failure_learn.ts` | Error → `remember`, plus a `hybrid_search` assist note. |
 | `auto_resolve.ts` | port of v1 `auto_resolve.ts` | `git commit -m` → `resolve_by_text`. |
 | `session.ts` | new | Session tracking + `register_pid` (v1 used the `session.created` hook). |
 | `messages.ts` | new | Message helpers + the human-turn predicate shared by the nudges. |
+| `conversation.ts` | new (v2) | The per-session conversation capture both guards read: text lines and the turn's own `tool-call` parts, keyed by the session id the context hook carries. A capture without a session id is dropped. |
 | `skill_nudge.ts` | port of v1 `skill_nudge.ts` | Staged skill suggestion on the terminal user message; the semantic stage is the same `guard_check` RPC with `purpose: "nudge"`. |
 | `ledger_nudge.ts` | port of v1 `ledger_nudge.ts` | Appends the active plan as a live ledger block. |
 | `idle_reminder.ts` | port of v1 `idle_reminder.ts` | Invisible yesmem reminder every Nth user turn. |
@@ -105,8 +107,8 @@ Every other hook still runs plain async code, lifted with `Effect.tryPromise` in
 
 | v1 hook | v2 mechanism | Notes |
 |---|---|---|
-| `tool.execute.before` | `ctx.tool.hook("execute.before", e)` | `e.input` and `e.tool` are mutable; failing with `Tool.Error` rejects the call. code_nav runs first, then rule_guard, then the tool-context injection. |
-| `tool.execute.after` | `ctx.tool.hook("execute.after", e)` | `status: "completed"` exposes a mutable `e.result`; `status: "error"` a mutable `e.error`. rule_guard's directive is injected first, then failure_learn, then auto_resolve. |
+| `tool.execute.before` | `ctx.tool.hook("execute.before", e)` | `e.input` and `e.tool` are mutable; failing with `Tool.Error` rejects the call. The tool-context injection first, then `code_nav`, then the rule guard and the tools advisor. |
+| `tool.execute.after` | `ctx.tool.hook("execute.after", e)` | `status: "completed"` exposes a mutable `e.result`; `status: "error"` a mutable `e.error`. `code_nav`'s annotation first, then `param_hint`'s names on a missing-key failure, then the tools hint, then rule_guard's directive, then failure_learn, then auto_resolve. |
 | `shell.env` | `ctx.shell.hook("create.before", e)` | Mutable `e.env`. |
 | `session.created` | `ctx.event.subscribe()` → `session.created`, `data.sessionID` | Registers the process with the daemon; mirrors the id into `process.env.YESMEM_SESSION_ID`. |
 | `experimental.chat.messages.transform` | `ctx.session.hook("context", e)` | Four handlers in registration order: read-only conversation capture for the guard, then the three nudges (`skill_nudge`, `ledger_nudge`, `idle_reminder`). Every nudge only patches the **last message the human actually wrote** (see below), keeps a marker guard against double patching, and produces identical bytes for every step of a turn. |
@@ -172,8 +174,9 @@ more, because the code that carried them moved into the daemon; one remains, and
 design rather than of the move.
 
 1. **The guard's provider egress is on by default, with no switch for itself.** Resolved. The plugin no longer
-   has a provider: `rule_guard.ts` and `skill_nudge.ts` send the tool arguments, up to 6 conversation lines and
-   the project path to the daemon over the local socket, and the daemon decides what leaves the machine
+   has a provider: `rule_guard.ts` and `skill_nudge.ts` send the tool arguments, up to 6 conversation lines,
+   the turn's own tool calls and the project path to the daemon over the local socket, and the daemon decides
+   what leaves the machine
    (`internal/guard`, documented in `docs/features/guard.md`). `YESMEM_GUARD_URL`/`_KEY`/`_MODEL`/`_NPM` still
    exist, but they are the daemon's. There is still no per-guard off switch; that remains a decision about
    the daemon, not about this plugin.

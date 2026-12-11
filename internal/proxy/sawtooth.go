@@ -38,6 +38,7 @@ type FrozenStubs struct {
 	persistFn    PersistFunc     // optional: persist frozen state to DB
 	loadFn       LoadFunc        // optional: load frozen state from DB on cold start
 	loadedFromDB map[string]bool // threadID → already attempted DB load
+	fromDisk     map[string]bool // threadID → token count came from another process
 }
 
 // frozenPersisted is the JSON-serializable form of frozen stub state.
@@ -68,6 +69,7 @@ func NewFrozenStubsWithTTL(ttl time.Duration) *FrozenStubs {
 		rawTokens:    make(map[string]int),
 		lastAccess:   make(map[string]time.Time),
 		loadedFromDB: make(map[string]bool),
+		fromDisk:     make(map[string]bool),
 	}
 }
 
@@ -124,6 +126,7 @@ func (f *FrozenStubs) Store(threadID string, stubbed []any, cutoff int, boundary
 	f.rawTokens[threadID] = rawTokenEstimate
 	f.lastAccess[threadID] = now
 	f.loadedFromDB[threadID] = true // in-memory is authoritative now
+	delete(f.fromDisk, threadID)
 	f.mu.Unlock()
 
 	// Persist to DB for cross-restart survival. writeMu is already held.
@@ -148,6 +151,10 @@ type FrozenResult struct {
 	Cutoff    int   // original message count at stub time
 	Tokens    int   // token estimate
 	RawTokens int   // raw token estimate at stub time (pre-compression)
+	// LoadedTokens marks a Tokens value restored from persisted state: it was
+	// counted by the process that froze the prefix, possibly a previous estimator
+	// generation, and is therefore not a measurement of these bytes.
+	LoadedTokens bool
 }
 
 // Get returns the frozen stubs for a thread if valid.
@@ -178,6 +185,7 @@ func (f *FrozenStubs) Get(threadID string, currentMessages []any) *FrozenResult 
 	pHash := f.prefixHash[threadID]
 	tokens := f.tokens[threadID]
 	rawTokens := f.rawTokens[threadID]
+	fromDisk := f.fromDisk[threadID]
 	f.mu.RUnlock()
 
 	// Validate: enough messages in current request
@@ -207,11 +215,25 @@ func (f *FrozenStubs) Get(threadID string, currentMessages []any) *FrozenResult 
 	}
 
 	return &FrozenResult{
-		Messages:  copied,
-		Cutoff:    cutoff,
-		Tokens:    tokens,
-		RawTokens: rawTokens,
+		Messages:     copied,
+		Cutoff:       cutoff,
+		Tokens:       tokens,
+		RawTokens:    rawTokens,
+		LoadedTokens: fromDisk,
 	}
+}
+
+// AdoptTokens replaces the stored token count of a frozen prefix with a fresh
+// count and drops the from-disk mark, so the correction survives this process
+// even when the prefix itself does not change again.
+func (f *FrozenStubs) AdoptTokens(threadID string, tokens int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.messages[threadID]; !ok {
+		return
+	}
+	f.tokens[threadID] = tokens
+	delete(f.fromDisk, threadID)
 }
 
 // LengthFor returns the number of frozen messages stored for threadID, or 0 if
@@ -339,6 +361,7 @@ func (f *FrozenStubs) Invalidate(threadID string) {
 	delete(f.tokens, threadID)
 	delete(f.rawTokens, threadID)
 	delete(f.lastAccess, threadID)
+	delete(f.fromDisk, threadID)
 	f.mu.Unlock()
 
 	if hadMessages && fn != nil {
@@ -388,6 +411,7 @@ func (f *FrozenStubs) Evict() int {
 			delete(f.rawTokens, tid)
 			delete(f.lastAccess, tid)
 			delete(f.loadedFromDB, tid)
+			delete(f.fromDisk, tid)
 			evicted++
 		}
 	}
@@ -444,6 +468,10 @@ func (f *FrozenStubs) loadFrozenFromDB(threadID string) {
 	f.rawTokens[threadID] = fp.RawTokens
 	f.stubTime[threadID] = now
 	f.lastAccess[threadID] = now
+	// The count came from the process that froze the prefix. The counter may have
+	// changed since, so the callers recount it once (Server.frozenStubFor) instead
+	// of treating it as a measurement of these bytes.
+	f.fromDisk[threadID] = true
 }
 
 // Has returns true if frozen stubs exist for a thread (without validation).
@@ -584,6 +612,7 @@ type SawtoothTrigger struct {
 	mu               sync.RWMutex
 	lastTotalTokens  map[string]int           // threadID → last API response input tokens
 	lastMessageCount map[string]int           // threadID → message count at last response
+	lastCollapsed    map[string]bool          // threadID → last response was measured on a collapsed payload
 	lastRequestTime  map[string]time.Time     // threadID → time of last API response
 	loadedFromDB     map[string]bool          // threadID → already attempted DB load
 	estimateFactor   map[string]float64       // threadID → measured actual/estimate ratio (1.0 = uncalibrated)
@@ -602,6 +631,7 @@ func NewSawtoothTrigger(pauseThreshold time.Duration, tokenThreshold, tokenMinim
 	return &SawtoothTrigger{
 		lastTotalTokens:  make(map[string]int),
 		lastMessageCount: make(map[string]int),
+		lastCollapsed:    make(map[string]bool),
 		lastRequestTime:  make(map[string]time.Time),
 		loadedFromDB:     make(map[string]bool),
 		estimateFactor:   make(map[string]float64),
@@ -730,6 +760,10 @@ type persistedState struct {
 	Tokens         int     `json:"tokens"`
 	MsgCount       int     `json:"msg_count"`
 	EstimateFactor float64 `json:"estimate_factor,omitempty"`
+	// Collapsed marks a total that was measured on a payload where the prefix had
+	// been replaced by stubs. Without that mark a reloaded proxy cannot tell the
+	// number apart from a measurement of the client's full history.
+	Collapsed bool `json:"collapsed,omitempty"`
 	// TS is the unix time of the last response. ShouldTrigger needs it for the
 	// pause trigger, and without it an evicted or restarted proxy loses the
 	// cold-cache signal for the first request of a resuming thread.
@@ -741,7 +775,7 @@ type persistedState struct {
 // measured actual/estimate ratio: the systematic gap between our count and what
 // the API charges is what makes a hard context limit reachable while the
 // estimate still looks harmless.
-func (st *SawtoothTrigger) UpdateAfterResponse(threadID string, totalInputTokens, messageCount int) {
+func (st *SawtoothTrigger) UpdateAfterResponse(threadID string, totalInputTokens, messageCount int, collapsed bool) {
 	st.mu.Lock()
 	if st.estimateFactor == nil {
 		st.estimateFactor = make(map[string]float64)
@@ -754,6 +788,10 @@ func (st *SawtoothTrigger) UpdateAfterResponse(threadID string, totalInputTokens
 	}
 	st.lastTotalTokens[threadID] = totalInputTokens
 	st.lastMessageCount[threadID] = messageCount
+	if st.lastCollapsed == nil {
+		st.lastCollapsed = make(map[string]bool)
+	}
+	st.lastCollapsed[threadID] = collapsed
 	now := time.Now()
 	st.lastRequestTime[threadID] = now
 	st.loadedFromDB[threadID] = true
@@ -767,10 +805,8 @@ func (st *SawtoothTrigger) UpdateAfterResponse(threadID string, totalInputTokens
 			// (foreign payload, cache-only usage, wrong unit), so it must not move
 			// the factor at all.
 			if ratio >= estimateFactorMin && ratio <= estimateFactorMax {
-				if prev, has := st.estimateFactor[threadID]; has && prev > 0 {
-					ratio = (prev + ratio) / 2
-				}
-				st.estimateFactor[threadID] = ratio
+				prev, has := st.estimateFactor[threadID]
+				st.estimateFactor[threadID] = nextEstimateFactor(prev, ratio, has && prev > 0)
 			}
 		}
 	}
@@ -782,6 +818,7 @@ func (st *SawtoothTrigger) UpdateAfterResponse(threadID string, totalInputTokens
 			Tokens:         totalInputTokens,
 			MsgCount:       messageCount,
 			EstimateFactor: factor,
+			Collapsed:      collapsed,
 			TS:             now.Unix(),
 		})
 		st.persistFn("sawtooth:"+threadID, string(data))
@@ -834,6 +871,25 @@ func (st *SawtoothTrigger) GetLastMessageCount(threadID string) int {
 	return st.lastMessageCount[threadID]
 }
 
+// GetLastCollapsed reports whether the last measured response came from a payload
+// whose prefix had been replaced by stubs. The caller needs it to decide whether
+// lastTotalTokens describes the history it is about to send.
+func (st *SawtoothTrigger) GetLastCollapsed(threadID string) bool {
+	st.mu.RLock()
+	collapsed := st.lastCollapsed[threadID]
+	loaded := st.loadedFromDB[threadID]
+	st.mu.RUnlock()
+
+	if loaded {
+		return collapsed
+	}
+	st.loadFromDB(threadID)
+
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.lastCollapsed[threadID]
+}
+
 // loadFromDB loads persisted token state for a thread. Called once per thread on cold start.
 // The daemon round trip runs WITHOUT the write lock: loadFn takes up to 15s on
 // a cold start, and holding st.mu across it queued every other thread's
@@ -882,12 +938,25 @@ func (st *SawtoothTrigger) loadFromDB(threadID string) {
 	if !parsed {
 		return
 	}
+	// State that outlived its thread is still a true statement about the past: it
+	// carries a token count the thread really had, and the idle gap that drives the
+	// pause trigger. What it no longer describes is the payload a resumed request
+	// will send, so it is marked the same way a collapsed response is — the
+	// estimate then counts the history instead of extending an old total. Prune
+	// bounded this in memory only, so a restart used to restore it as if current.
+	stale := state.TS > 0 && time.Since(time.Unix(state.TS, 0)) > sawtoothStateTTL
 
 	st.mu.Lock()
 	// A response that landed during the load already wrote fresher state.
 	if _, answered := st.lastTotalTokens[threadID]; !answered {
 		st.lastTotalTokens[threadID] = state.Tokens
 		st.lastMessageCount[threadID] = state.MsgCount
+		if state.Collapsed || stale {
+			if st.lastCollapsed == nil {
+				st.lastCollapsed = make(map[string]bool)
+			}
+			st.lastCollapsed[threadID] = true
+		}
 		if state.TS > 0 && state.TS <= time.Now().Unix() {
 			// A future timestamp would make time.Since negative and suppress the
 			// pause trigger for that thread forever; proxy_state is socket-writable.
@@ -920,7 +989,11 @@ func (st *SawtoothTrigger) finishLoad(threadID string, done chan struct{}) {
 // shouldInvalidateFrozen decides whether existing frozen stubs must be
 // re-created. Only the combined token count (frozen + fresh + overhead)
 // matters — lastTokens from the previous API response reflects the
-// PRE-collapse state and must not invalidate already-good stubs.
+// PRE-collapse state and must not invalidate already-good stubs. The count must
+// arrive in API token units (scaled by the thread's measured ratio): our own
+// count of a stubbed payload runs above the API's whenever the estimator
+// overvalues a block, and comparing it unscaled against a threshold declared
+// every such prefix expired on every request.
 func shouldInvalidateFrozen(combinedTokens, threshold int) bool {
 	return combinedTokens > threshold
 }
@@ -949,10 +1022,59 @@ func (st *SawtoothTrigger) applyEstimateFactor(threadID string, raw int) int {
 // estimateFactorMin/Max define both the validity band for a single measured
 // sample and the bounds of the resulting factor: a response outside the band
 // does not describe our counting error, so it is discarded.
+//
+// The band rejects non-samples — a cache-only response reports almost nothing, a
+// foreign payload reports something unrelated — not our own error. The ends are
+// measurements, not guesses: the bottom has to reach 0.081 (830k estimated, 67k
+// measured, 2026-11-16), and the top has to reach the measured undercount of
+// text-only counting (46k estimated, 179k actual — the 3.9x sample of #45214,
+// which labels the same numbers 5.8x; the label is wrong, the numbers are the
+// evidence). The ceiling sits one step above that sample. While the band stopped
+// at 0.5/2.0 both kinds of sample were discarded, so the collapse budget and the
+// frozen-prefix expiry kept working in 1x units.
 const (
-	estimateFactorMin = 0.5
-	estimateFactorMax = 2.0
+	estimateFactorMin = 0.05
+	estimateFactorMax = 5.0
 )
+
+// estimateFactorStep bounds how far a single sample may move the factor. The
+// sample slot is per thread, not per request, so two overlapping requests can
+// pair one estimate with the other response (see ClearSentEstimate); the narrow
+// band used to absorb that mispair, and this step limit replaces the bound now
+// that the band has to admit a real error of one order of magnitude.
+const estimateFactorStep = 3
+
+// nextEstimateFactor folds a measured actual/estimate ratio into a thread's
+// factor. had=false means no sample was ever accepted for the thread: the first
+// measurement is taken as it is (only clamped to the band), because smoothing it
+// against an assumed 1.0 would hide exactly the error we want to correct. Every
+// later sample is averaged with the previous factor and may not move it by more
+// than estimateFactorStep.
+func nextEstimateFactor(prev, sample float64, had bool) float64 {
+	if !had || prev <= 0 {
+		return clampEstimateFactor(sample)
+	}
+	next := (prev + sample) / 2
+	if limit := prev * estimateFactorStep; next > limit {
+		next = limit
+	}
+	if limit := prev / estimateFactorStep; next < limit {
+		next = limit
+	}
+	return clampEstimateFactor(next)
+}
+
+func clampEstimateFactor(f float64) float64 {
+	// Written as a negated comparison so a NaN (unreachable: the ratio is a
+	// quotient of two positive ints) lands on the lower bound instead of passing.
+	if !(f >= estimateFactorMin) {
+		return estimateFactorMin
+	}
+	if f > estimateFactorMax {
+		return estimateFactorMax
+	}
+	return f
+}
 
 // SetSentEstimate records the token estimate of the payload that is about to
 // be sent. The next UpdateAfterResponse derives the actual/estimate ratio from
@@ -979,8 +1101,9 @@ func (st *SawtoothTrigger) SetSentEstimate(threadID string, estimate int) {
 // leave a sample behind for the next response to consume).
 // The slot is per thread, not per request: two requests overlapping on one
 // thread can still pair one sample with the other response. Such a mispair is
-// bounded by the sample band (0.5..2.0) and the EMA smooths it away over the
-// next responses, so it is accepted rather than plumbed per request.
+// bounded by the sample band and by estimateFactorStep, and the EMA smooths it
+// away over the next responses, so it is accepted rather than plumbed per
+// request.
 func (st *SawtoothTrigger) ClearSentEstimate(threadID string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()

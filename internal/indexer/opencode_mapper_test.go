@@ -119,6 +119,177 @@ func TestMapOpencodeParts_ToolUse(t *testing.T) {
 	}
 }
 
+func TestMapOpencodeParts_NewToolShape(t *testing.T) {
+	// Newer opencode v2 stores tool parts in session_part with name/id/content
+	// instead of tool/callID/output.
+	dbMsgs := []opencodeDBMessage{
+		{
+			ID: "msg_5", SessionID: "ses_test",
+			Role: "assistant",
+			Part: opencodeDBPart{
+				Type: "tool",
+				ID:   "call_xyz",
+				Name: "execute",
+				ToolState: &opencodeToolState{
+					Status: "completed",
+					Input:  json.RawMessage(`{"command":"ls"}`),
+					Content: []opencodeToolContent{
+						{Type: "text", Text: "file1.txt\n"},
+						{Type: "text", Text: "file2.txt"},
+					},
+				},
+			},
+		},
+	}
+	msgs := mapOpencodeMessages(dbMsgs)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages (tool_use + tool_result), got %d", len(msgs))
+	}
+	toolUse := msgs[0]
+	if toolUse.ToolName != "execute" {
+		t.Fatalf("tool_use ToolName: %q, want execute (from part.Name)", toolUse.ToolName)
+	}
+	if !strings.Contains(toolUse.Content, "ls") {
+		t.Fatalf("tool_use Content should contain tool input, got %q", toolUse.Content)
+	}
+	toolResult := msgs[1]
+	if toolResult.Content != "file1.txt\nfile2.txt" {
+		t.Fatalf("tool_result Content mismatch: %q, want joined state.content text", toolResult.Content)
+	}
+}
+
+func TestMapOpencodeParts_ToolErrorObject(t *testing.T) {
+	// session_part state.error is a JSON object; unmarshalling it into a string
+	// would fail and block the whole scan watermark.
+	dbMsgs := []opencodeDBMessage{
+		{
+			ID: "msg_6", SessionID: "ses_test",
+			Role: "assistant",
+			Part: opencodeDBPart{
+				Type: "tool",
+				Name: "execute",
+				ToolState: &opencodeToolState{
+					Status: "error",
+					Input:  json.RawMessage(`{"command":"false"}`),
+					Error:  json.RawMessage(`{"type":"tool.execution","message":"exit code 1"}`),
+				},
+			},
+		},
+	}
+	msgs := mapOpencodeMessages(dbMsgs)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	if msgs[1].Content != "exit code 1" {
+		t.Fatalf("tool_result Content: %q, want error message from state.error object", msgs[1].Content)
+	}
+}
+
+func TestMapOpencodeParts_ToolErrorString(t *testing.T) {
+	// Older/other variants may emit state.error as a plain string.
+	dbMsgs := []opencodeDBMessage{
+		{
+			ID: "msg_7", SessionID: "ses_test",
+			Role: "assistant",
+			Part: opencodeDBPart{
+				Type: "tool",
+				Name: "execute",
+				ToolState: &opencodeToolState{
+					Status: "error",
+					Input:  json.RawMessage(`{"command":"false"}`),
+					Error:  json.RawMessage(`"plain failure"`),
+				},
+			},
+		},
+	}
+	msgs := mapOpencodeMessages(dbMsgs)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	if msgs[1].Content != "plain failure" {
+		t.Fatalf("tool_result Content: %q, want error string", msgs[1].Content)
+	}
+}
+
+func TestMapOpencodeParts_OutputPreferredOverContent(t *testing.T) {
+	// state.output wins when non-empty; state.content is the fallback.
+	dbMsgs := []opencodeDBMessage{
+		{
+			ID: "msg_8", SessionID: "ses_test",
+			Role: "assistant",
+			Part: opencodeDBPart{
+				Type: "tool",
+				Tool: "read",
+				ToolState: &opencodeToolState{
+					Status: "completed",
+					Input:  json.RawMessage(`{"path":"a"}`),
+					Output: "from output",
+					Content: []opencodeToolContent{
+						{Type: "text", Text: "from content"},
+					},
+				},
+			},
+		},
+	}
+	msgs := mapOpencodeMessages(dbMsgs)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	if msgs[1].Content != "from output" {
+		t.Fatalf("tool_result Content: %q, want state.output", msgs[1].Content)
+	}
+	if msgs[0].ToolName != "read" {
+		t.Fatalf("tool_use ToolName: %q, want read (from part.Tool)", msgs[0].ToolName)
+	}
+}
+
+func TestMapOpencodeParts_RunningTool(t *testing.T) {
+	// A running tool has no output yet; the mapper must not drop the turn.
+	dbMsgs := []opencodeDBMessage{
+		{
+			ID: "msg_9", SessionID: "ses_test",
+			Role: "assistant",
+			Part: opencodeDBPart{
+				Type: "tool",
+				Name: "execute",
+				ToolState: &opencodeToolState{
+					Status: "running",
+					Input:  json.RawMessage(`{"command":"sleep 1"}`),
+				},
+			},
+		},
+	}
+	msgs := mapOpencodeMessages(dbMsgs)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages (tool_use + empty tool_result), got %d", len(msgs))
+	}
+	if msgs[0].MessageType != "tool_use" || msgs[0].ToolName != "execute" {
+		t.Fatalf("unexpected tool_use: type=%s tool=%s", msgs[0].MessageType, msgs[0].ToolName)
+	}
+}
+
+func TestMapOpencodeParts_ToolWithoutState(t *testing.T) {
+	// A stateless tool part (pending shape without state) must still surface
+	// the turn as a tool_use instead of vanishing.
+	dbMsgs := []opencodeDBMessage{
+		{
+			ID: "msg_ns", SessionID: "ses_test",
+			Role: "assistant",
+			Part: opencodeDBPart{
+				Type: "tool",
+				Name: "execute",
+			},
+		},
+	}
+	msgs := mapOpencodeMessages(dbMsgs)
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message (tool_use), got %d", len(msgs))
+	}
+	if msgs[0].MessageType != "tool_use" || msgs[0].ToolName != "execute" {
+		t.Fatalf("unexpected message: type=%s tool=%s", msgs[0].MessageType, msgs[0].ToolName)
+	}
+}
+
 func TestMapOpencodeParts_SkipStepMarkers(t *testing.T) {
 	dbMsgs := []opencodeDBMessage{
 		{ID: "m1", SessionID: "ses_test", Role: "assistant", Part: opencodeDBPart{Type: "step-start"}},

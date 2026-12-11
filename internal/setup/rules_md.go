@@ -68,7 +68,7 @@ var rulesmdBestPractices = []string{
 	"",
 	"## Shell & Commands",
 	"Bash commands: always single-line, chain with && or ;. No heredoc, no multiline.",
-	"API calls & Bash: always set timeouts, never longer than 20 seconds.",
+	"Timeouts belong to the command, not to the clock: give a long job a long timeout and a remote HTTP call a short one (≤30 s); never shorten a timeout and poll in a loop instead.",
 	"Never manually copy binaries (e.g., `cp yesmem ~/.local/bin/`). Always use `make deploy` instead.",
 	"Block destructive Bash: no `rm -rf` at all, no exception (the guard refuses it in code before any model is asked); a plain delete inside the project needs one refusal plus a repeated attempt whose comment carries an approval word (`# Freigabe: <who>`); no `git push --force` to protected branches, no `DROP TABLE` or schema migration without backup check.",
 	"",
@@ -547,6 +547,11 @@ Number a rule you want the guard to be able to BLOCK on as 1000 or higher, one l
 ("1000. Never write into generated/."). The reserved range keeps it apart from the standard set: the model may
 cite it, and the citation cannot be read as a standard rule of the same number. A lower number is stripped before
 the model sees the line — the standard set owns those numbers.
+
+A project rule may also block a shell command by name: write
+"1001. shell-block: ^npm publish" and the guard refuses a Bash or REPL call whose command matches that
+expression, before any model is asked. The pattern is a Go regular expression; one that does not compile is
+ignored and named in the answer.
 
 ## Language rules detected from this checkout
 

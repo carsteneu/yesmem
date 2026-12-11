@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/carsteneu/yesmem/internal/storage"
-	"github.com/carsteneu/yesmem/internal/verify"
 )
 
 // doneClaimContent is a scratchpad that claims completion: seven COMPLETE phase
@@ -235,11 +234,18 @@ func TestDoneGateReleasesAReportThePreCheckAccepted(t *testing.T) {
 
 // The verdict belongs to the tree it judged. Residue that appears after the
 // pre-check makes an accepted verdict a statement about another state, so the gate
-// must not release on it: the agent runs the pre-check again and gets the file
-// list, which is the whole point of judging the working tree.
+// does not release on it: it runs the check for the tree in front of it, and the
+// residue is what that run refutes.
 func TestDoneGateDoesNotReuseAVerdictForAnotherWorktree(t *testing.T) {
 	resetDoneGuardState()
 	resetDoneGateVerifyStates()
+	resetGateSelfRuns()
+	// The gate's own run reaches git, and git reads the user's config from HOME
+	// and XDG_CONFIG_HOME: a broad excludesFile in either would hide the residue
+	// this test depends on. Empty roots keep the judgement independent of the
+	// machine. GIT_CONFIG_* cannot help here: the verifier strips every GIT_ var.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	h, s := mustHandler(t)
 	repo, _, _ := claimsRepo(t)
 	report := "[COMMIT: " + strings.Repeat("0", 40) + "]\n"
@@ -270,8 +276,10 @@ func TestDoneGateDoesNotReuseAVerdictForAnotherWorktree(t *testing.T) {
 		t.Fatalf("write residue: %v", err)
 	}
 
-	h.verifySlot <- struct{}{}
-	defer func() { <-h.verifySlot }()
+	// No slot is held here on purpose: the gate must judge the tree in front of it,
+	// and that run is the witness that the accepted verdict was not reused. Holding
+	// the slot would make that run wait out done_verify.max_wait (10m by default), so
+	// a hold added back would turn this test into a timeout, not a failure.
 	if !h.gateDoneVerify(agent, h.readAgentScratchpad(agent)) {
 		t.Fatal("gateDoneVerify = false, want true: a compliant DONE claim is in scope")
 	}
@@ -287,19 +295,33 @@ func TestDoneGateDoesNotReuseAVerdictForAnotherWorktree(t *testing.T) {
 	if state == nil || state.Status != doneVerifyBlocked {
 		t.Fatalf("state = %+v, want a block for the changed tree", state)
 	}
+	if state.Fingerprint == context.key {
+		t.Fatalf("fingerprint = %q, want the residue's own key, not the accepted verdict's", state.Fingerprint)
+	}
+	// The registry must hold the run's own judgement of the residue, not only the
+	// accepted verdict that was seeded above: that entry is what the gate read.
+	fresh := h.verifyVerdictFor(state.Fingerprint)
+	if fresh == nil || fresh.Status != doneVerifyBlocked {
+		t.Fatalf("verdict under the residue's key = %+v, want the run's block: the gate reused the accepted verdict", fresh)
+	}
 	if !strings.Contains(state.Reason, "working tree") {
 		t.Errorf("reason = %q, want it to name the working tree", state.Reason)
+	}
+	if !strings.Contains(state.Reason, "leftover.go") {
+		t.Errorf("reason = %q, want it to name the residue the tree holds", state.Reason)
 	}
 	if !strings.Contains(state.Precondition, "verify-claims") {
 		t.Errorf("precondition = %q, want the command that judges the tree", state.Precondition)
 	}
 }
 
-// A DONE claim without a pre-check is a defect: the gate no longer runs the
-// verification itself, and it must say which command produces the verdict.
-func TestDoneGateBlocksADoneWithoutAPreCheck(t *testing.T) {
+// A DONE claim the agent never had checked is no longer a defect reported back to it: the gate runs the
+// check itself and the verdict for the state in front of it decides. The report names a commit that does
+// not exist, so the gate's own run refutes it — the block comes from a verdict, not from its absence.
+func TestDoneGateChecksADoneTheAgentLeftUnchecked(t *testing.T) {
 	resetDoneGuardState()
 	resetDoneGateVerifyStates()
+	resetGateSelfRuns()
 	h, s := mustHandler(t)
 	repo, _, _ := claimsRepo(t)
 
@@ -307,7 +329,7 @@ func TestDoneGateBlocksADoneWithoutAPreCheck(t *testing.T) {
 	agent := endToEndAgent(t, h, s, id, repo, "[COMMIT: "+strings.Repeat("0", 40)+"]\n")
 
 	if !h.gateDoneVerify(agent, h.readAgentScratchpad(agent)) {
-		t.Fatal("gateDoneVerify = false, want true: an unchecked DONE claim is a verdict")
+		t.Fatal("gateDoneVerify = false, want true: a DONE claim is still the gate's business")
 	}
 	after, err := s.AgentGet(id)
 	if err != nil {
@@ -316,82 +338,68 @@ func TestDoneGateBlocksADoneWithoutAPreCheck(t *testing.T) {
 	if after.Status != "paused" {
 		t.Errorf("status = %q, want paused: the report was promoted to DONE unchecked", after.Status)
 	}
-	if !strings.HasPrefix(after.Progress, "paused: DONE-VERIFY-BLOCKED (defect):") {
-		t.Errorf("progress = %q, want the defect block the guard layer matches", after.Progress)
+	if !strings.HasPrefix(after.Progress, "paused: DONE-VERIFY-BLOCKED (refuted):") {
+		t.Errorf("progress = %q, want the refutation of the gate's own run", after.Progress)
 	}
 	state := h.doneGateVerifyStateFor(id)
-	if state == nil || state.Kind != "defect" || !state.AwaitingVerdict {
-		t.Fatalf("state = %+v, want a defect that awaits the verdict", state)
+	if state == nil || state.Kind != "refuted" || state.AwaitingVerdict {
+		t.Fatalf("state = %+v, want a refutation: the gate ran the check, so nothing is awaited", state)
 	}
-	if len(doneGateVerdicts) != 0 {
-		t.Fatalf("the verdict registry holds %d entries, want 0: the gate ran a check of its own", len(doneGateVerdicts))
+	// The registry holds the verdict the gate produced itself — the point of the change.
+	if len(doneGateVerdicts) == 0 {
+		t.Fatal("the verdict registry is empty: the gate still waited for the agent instead of checking")
 	}
 
 	message := doneVerifyBlockedMessage(*after, state)
-	for _, want := range []string{
-		"has not been verified",
-		"yesmem verify-claims",
-		"--profile " + verify.ProfileYesloopDone,
-		"--policy " + doneVerifyPolicyName,
-		"--section 'yesloop-" + id + "-verify'",
-	} {
+	for _, want := range []string{"did not survive verification", "0000000000000000000000000000000000000000"} {
 		if !strings.Contains(message, want) {
 			t.Errorf("message %q does not carry %q", message, want)
 		}
 	}
-	if strings.Contains(message, "did not survive verification") {
-		t.Errorf("message %q claims a verification that never ran", message)
-	}
 
-	// The tick guard: the same missing precondition is not counted twice.
+	// The tick guard: a report whose state did not move is checked once, and the round is not counted twice.
 	if !h.gateDoneVerify(*after, h.readAgentScratchpad(*after)) {
 		t.Fatal("gateDoneVerify = false on the second tick, want true")
 	}
 	if got := h.doneGateVerifyStateFor(id); got == nil || got.BlockedRounds != 1 {
-		t.Errorf("state = %+v, want one counted round for one missing precondition", got)
+		t.Errorf("state = %+v, want one counted round for one checked report", got)
 	}
 }
 
-// A verdict only applies while the facts it was reached on hold. When the text,
-// the tree or the branch moved, the gate says which one did, instead of asking
-// the agent to reproduce a verdict it already has.
-func TestDoneGateNamesWhyAStoredVerdictIsStale(t *testing.T) {
+// A stored verdict only applies to the state it judged. When that state moved — the report was rewritten,
+// HEAD advanced, the branch changed — the gate does not hand the question back to the agent: it runs the
+// check for the moved state and the fresh verdict decides. The reason travels along so a refutation can say
+// what changed since the last judgement.
+func TestDoneGateRechecksWhenTheStoredVerdictDoesNotApply(t *testing.T) {
 	const report = "[COMMIT: " + "0000000000000000000000000000000000000000" + "]\n"
 
 	for _, tc := range []struct {
 		name   string
-		mutate func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) string
-		want   string
+		mutate func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent)
 	}{
 		{
 			name: "the report text changed",
-			mutate: func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) string {
-				rewritten := report + "\n[PLAN: somewhere]\n"
-				writeReport(t, s, agent, rewritten)
-				return rewritten
+			mutate: func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) {
+				writeReport(t, s, agent, report+"\n[PLAN: somewhere]\n")
 			},
-			want: "the report text changed",
 		},
 		{
 			name: "HEAD moved",
-			mutate: func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) string {
+			mutate: func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) {
 				gitIn(t, agent.WorkDir, "commit", "-q", "--allow-empty", "-m", "work after the verdict")
-				return report
 			},
-			want: "HEAD moved",
 		},
 		{
 			name: "the branch changed",
-			mutate: func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) string {
+			mutate: func(t *testing.T, h *Handler, s *storage.Store, agent storage.Agent) {
 				gitIn(t, agent.WorkDir, "checkout", "-q", "-b", "feature")
-				return report
 			},
-			want: "the branch changed",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resetDoneGuardState()
 			resetDoneGateVerifyStates()
+			resetGateSelfRuns()
 			h, s := mustHandler(t)
 			repo, _, _ := claimsRepo(t)
 
@@ -410,7 +418,7 @@ func TestDoneGateNamesWhyAStoredVerdictIsStale(t *testing.T) {
 				ReportSession: old.reportSession,
 			})
 
-			current := tc.mutate(t, h, s, agent)
+			tc.mutate(t, h, s, agent)
 			row, err := s.AgentGet(id)
 			if err != nil {
 				t.Fatalf("AgentGet: %v", err)
@@ -419,30 +427,39 @@ func TestDoneGateNamesWhyAStoredVerdictIsStale(t *testing.T) {
 				t.Fatal("gateDoneVerify = false, want true")
 			}
 			state := h.doneGateVerifyStateFor(id)
-			if state == nil || state.Status != doneVerifyBlocked || !state.AwaitingVerdict {
-				t.Fatalf("state = %+v, want a defect that awaits a fresh verdict", state)
+			if state == nil {
+				t.Fatal("no state after the tick")
 			}
-			if !strings.Contains(state.StaleBecause, tc.want) {
-				t.Errorf("stale reason = %q, want it to say %q", state.StaleBecause, tc.want)
+			// The moved state is judged by a verdict of its own, never left waiting for one. Which kind that
+			// verdict is belongs to verify-claims (this report's commit line is not a hash, so it is a defect
+			// claim) — the gate's contract is only that it reached one.
+			if state.AwaitingVerdict {
+				t.Fatalf("state = %+v, want a judgement: the gate can check the state in front of it", state)
+			}
+			if state.Status != doneVerifyBlocked {
+				t.Fatalf("state = %+v, want a block carrying the fresh verdict", state)
+			}
+			if len(doneGateVerdicts) == 0 {
+				t.Fatal("the verdict registry is empty: the gate waited for the agent instead of checking")
 			}
 			message := doneVerifyBlockedMessage(*row, state)
-			if !strings.Contains(message, tc.want) {
-				t.Errorf("message %q does not name why the verdict no longer applies (%q)", message, tc.want)
+			if strings.Contains(message, "has not been verified") {
+				t.Errorf("message %q still reports a missing verdict", message)
 			}
-			if !strings.Contains(message, current[:20]) && !strings.Contains(message, "yesmem verify-claims") {
-				t.Errorf("message %q does not name the way to a new verdict", message)
+			if !strings.Contains(message, "did not survive verification") {
+				t.Errorf("message %q does not report the fresh verdict", message)
 			}
 		})
 	}
 }
 
-// A verdict is diagnosed against the verdict itself when the agent has no state of
-// its own: a plan written after the run moves the key, and the block must say that
-// the report is fine and the judgement is not. The order "plan first, then the
-// run" is the agent's contract; this is what a violation looks like.
-func TestDoneGateNamesAPlanChangeWithoutAPriorAgentState(t *testing.T) {
+// A plan that moved after the run changes the question the verdict answered. The gate does not hand it back
+// with "the plan changed" any more: it checks the state in front of it. The reason still travels along, so a
+// refutation can say the plan moved rather than the code.
+func TestDoneGateRechecksWhenThePlanMovedAfterTheRun(t *testing.T) {
 	resetDoneGuardState()
 	resetDoneGateVerifyStates()
+	resetGateSelfRuns()
 	h, s := mustHandler(t)
 	repo, _, _ := claimsRepo(t)
 
@@ -483,24 +500,21 @@ func TestDoneGateNamesAPlanChangeWithoutAPriorAgentState(t *testing.T) {
 		t.Fatal("gateDoneVerify = false, want true")
 	}
 	state := h.doneGateVerifyStateFor(id)
-	if state == nil || state.Status != doneVerifyBlocked || !state.AwaitingVerdict {
-		t.Fatalf("state = %+v, want a block that awaits a fresh verdict", state)
+	if state == nil {
+		t.Fatal("no state after the tick")
 	}
-	if !strings.Contains(state.StaleBecause, "the plan changed") {
-		t.Errorf("stale reason = %q, want the plan named", state.StaleBecause)
+	if state.AwaitingVerdict {
+		t.Fatalf("state = %+v, want a judgement: the moved plan is a state the gate can check", state)
+	}
+	if len(doneGateVerdicts) == 0 {
+		t.Fatal("the verdict registry is empty: the gate waited for the agent instead of checking")
 	}
 	message := doneVerifyBlockedMessage(*agentRow(t, s, id), state)
-	if !strings.Contains(message, "the plan changed") {
-		t.Errorf("message %q does not name the plan change", message)
-	}
-	if strings.Contains(message, "Fix the report section") {
-		t.Errorf("message %q sends the agent to an unchanged report", message)
+	if strings.Contains(message, "the plan changed") {
+		t.Errorf("message %q still bounces the plan change back at the agent", message)
 	}
 	if strings.Contains(message, "has not been verified") {
-		t.Errorf("message %q claims nothing was checked although a verdict exists", message)
-	}
-	if !strings.Contains(message, "yesmem verify-claims") {
-		t.Errorf("message %q does not name the command that produces a new verdict", message)
+		t.Errorf("message %q still reports a missing verdict", message)
 	}
 }
 
@@ -798,12 +812,13 @@ func TestDoneGateNotifiesTheOrchestratorOncePerStateChange(t *testing.T) {
 	}
 }
 
-// A hold whose run vanished must become a verdict. EndVerifyRun without a stored
-// verdict is a run that died, and staying pending would freeze the agent with no
-// message and no counted round.
-func TestDoneGateBlocksWhenThePreCheckVanishes(t *testing.T) {
+// A hold whose run vanished must become a judgement, not a freeze: the gate checks the state itself. Staying
+// pending would leave the agent with no message and no counted round, and handing the question back would cost
+// it a round for a run that already died.
+func TestDoneGateChecksWhenThePreCheckVanished(t *testing.T) {
 	resetDoneGuardState()
 	resetDoneGateVerifyStates()
+	resetGateSelfRuns()
 	h, s := mustHandler(t)
 	repo, _, _ := claimsRepo(t)
 
@@ -831,8 +846,17 @@ func TestDoneGateBlocksWhenThePreCheckVanishes(t *testing.T) {
 		t.Fatal("gateDoneVerify = false after the run vanished, want true")
 	}
 	state := h.doneGateVerifyStateFor(id)
-	if state == nil || state.Status != doneVerifyBlocked || !state.AwaitingVerdict {
-		t.Fatalf("state = %+v, want a defect: the run is gone and no verdict exists", state)
+	if state == nil {
+		t.Fatal("no state after the vanished run")
+	}
+	if state.Status == doneVerifyPending {
+		t.Fatalf("state = %+v, want a judgement: the run is gone and the gate can check the report", state)
+	}
+	if state.AwaitingVerdict {
+		t.Fatalf("state = %+v, want a verdict instead of a question for the agent", state)
+	}
+	if len(doneGateVerdicts) == 0 {
+		t.Fatal("the verdict registry is empty: the gate waited for the agent instead of checking")
 	}
 	if state.BlockedRounds != 1 {
 		t.Errorf("rounds = %d, want the vanished run counted once", state.BlockedRounds)
@@ -1265,11 +1289,12 @@ func TestDoneGateBlocksAClaimlessReportWithoutARun(t *testing.T) {
 	}
 }
 
-// The presence block is bound to the report like every other verdict: a corrected
-// report is a different report, and the verdict for it is what releases the agent.
+// A corrected report is a different report, and the verdict for it is what releases the agent — whether the
+// gate reached that verdict itself or read one the agent produced.
 func TestDoneGateReleasesACorrectedReportOnceAPreCheckAcceptsIt(t *testing.T) {
 	resetDoneGuardState()
 	resetDoneGateVerifyStates()
+	resetGateSelfRuns()
 	h, s := mustHandler(t)
 	repo, _, _ := claimsRepo(t)
 
@@ -1280,21 +1305,21 @@ func TestDoneGateReleasesACorrectedReportOnceAPreCheckAcceptsIt(t *testing.T) {
 	if !h.gateDoneVerify(agent, h.readAgentScratchpad(agent)) {
 		t.Fatal("gateDoneVerify = false on the unstated report, want true")
 	}
-	if blocked := h.doneGateVerifyStateFor(id); blocked == nil || blocked.Kind != "defect" {
-		t.Fatalf("state = %+v, want the defect block", blocked)
+	if blocked := h.doneGateVerifyStateFor(id); blocked == nil {
+		t.Fatal("the unstated report was released")
 	}
 
-	// The agent rewrites the report and runs the pre-check. The new claim means a
-	// new key, and the verdict for it releases it.
+	// The agent rewrites the report. That is a new question, and its verdict decides.
 	rewritten := "[COMMIT: " + strings.Repeat("0", 40) + "]\n"
 	writeReport(t, s, agent, rewritten)
 	if !h.gateDoneVerify(agent, h.readAgentScratchpad(agent)) {
 		t.Fatal("gateDoneVerify = false for the corrected report, want true")
 	}
-	if got := h.doneGateVerifyStateFor(id); got == nil || !got.AwaitingVerdict {
-		t.Fatalf("state = %+v, want a block awaiting the new verdict", got)
+	if got := h.doneGateVerifyStateFor(id); got == nil || got.AwaitingVerdict {
+		t.Fatalf("state = %+v, want a judgement on the corrected report", got)
 	}
 
+	// The verdict for the corrected report is what releases the agent.
 	acceptedVerdict(t, h, agent, rewritten)
 	row, err := s.AgentGet(id)
 	if err != nil {

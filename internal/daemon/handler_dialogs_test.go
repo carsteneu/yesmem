@@ -119,18 +119,6 @@ func TestResolveSessionID_PIDLookup(t *testing.T) {
 	}
 }
 
-func TestResolveSessionID_ActiveSessionFallback(t *testing.T) {
-	h, _ := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "active-fallback"
-	h.activeSessionMu.Unlock()
-
-	got := h.resolveSessionID(map[string]any{}, "missing")
-	if got != "active-fallback" {
-		t.Errorf("got %q, want active-fallback", got)
-	}
-}
-
 // --- resolveSessionID: ambiguous PIDs ---
 //
 // The opencode plugin registers the PID that hosts a session. When one PID is
@@ -295,11 +283,8 @@ func TestResolveSessionID_PIDDBFallback_TwoParallelAgents(t *testing.T) {
 
 func TestHandleStartDialog_OK(t *testing.T) {
 	h, _ := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "initiator-1"
-	h.activeSessionMu.Unlock()
 
-	resp := h.handleStartDialog(map[string]any{"partner": "partner-1", "topic": "test topic"})
+	resp := h.handleStartDialog(map[string]any{"initiator": "initiator-1", "partner": "partner-1", "topic": "test topic"})
 	if resp.Error != "" {
 		t.Fatal(resp.Error)
 	}
@@ -319,10 +304,7 @@ func TestHandleStartDialog_MissingParams(t *testing.T) {
 		t.Error("expected error for missing initiator")
 	}
 
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "init-1"
-	h.activeSessionMu.Unlock()
-	resp = h.handleStartDialog(map[string]any{})
+	resp = h.handleStartDialog(map[string]any{"initiator": "init-1"})
 	if resp.Error == "" {
 		t.Error("expected error for missing partner")
 	}
@@ -347,9 +329,6 @@ func TestHandleSendTo_MissingParams(t *testing.T) {
 // replies to the label reached a foreign session (YM-60).
 func TestHandleSendTo_UnidentifiedSenderIsNotTheActiveSession(t *testing.T) {
 	h, s := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "foreign-session"
-	h.activeSessionMu.Unlock()
 
 	resp := h.Handle(Request{Method: "send_to", Params: map[string]any{"target": "tgt-1", "content": "hello"}})
 	if resp.Error != "" {
@@ -504,14 +483,6 @@ func TestHandleRegisterPID_OK(t *testing.T) {
 	if pid != 12345 {
 		t.Errorf("pid=%d, want 12345", pid)
 	}
-
-	// Also updates activeSessionID
-	h.activeSessionMu.Lock()
-	active := h.activeSessionID
-	h.activeSessionMu.Unlock()
-	if active != "pid-sess-1" {
-		t.Errorf("activeSessionID=%q, want pid-sess-1", active)
-	}
 }
 
 func TestHandleRegisterPID_MissingParams(t *testing.T) {
@@ -631,9 +602,6 @@ func TestHandleBroadcast_OK(t *testing.T) {
 
 func TestHandleBroadcast_MissingParams(t *testing.T) {
 	h, _ := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "bc-sender"
-	h.activeSessionMu.Unlock()
 
 	resp := h.Handle(Request{Method: "broadcast", Params: map[string]any{"content": "c"}})
 	if resp.Error == "" {
@@ -647,7 +615,7 @@ func TestHandleBroadcast_MissingParams(t *testing.T) {
 
 func TestHandleBroadcast_MissingSender(t *testing.T) {
 	h, _ := mustHandler(t)
-	// No activeSessionID, no sender param
+	// No sender param — and no global active session to fall back to.
 	resp := h.Handle(Request{Method: "broadcast", Params: map[string]any{"project": "p", "content": "c"}})
 	if resp.Error == "" {
 		t.Error("expected error for missing sender")

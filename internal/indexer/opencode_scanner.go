@@ -3,9 +3,11 @@ package indexer
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -58,6 +60,7 @@ func NewOpencodeScanner(dbPath string, store *storage.Store, logger *log.Logger,
 		scanner.lastScanAt = time.UnixMilli(state.LastUpdatedMs)
 		scanner.lastSessionID = state.LastSessionID
 	}
+	scanner.maybeBackfillSessionParts()
 	return scanner
 }
 
@@ -124,6 +127,14 @@ func archiveDocumentName(sessionID string) string {
 // function of its own so the handle the scanner works with can be tested directly.
 func openOpencodeDB(path string) (*sql.DB, error) {
 	return storage.OpenSQLiteReadOnly(path)
+}
+
+// fileExists reports whether path names an existing regular file. The sqlite
+// driver creates a missing file on open even in read-only mode variants, so a
+// missing opencode database needs this explicit check before any query.
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
 func (s *OpencodeScanner) MaybeScan() int {
@@ -286,6 +297,20 @@ func newestTime(db *sql.DB, table string) int64 {
 	return newest.Int64
 }
 
+// hasSessionParts reports whether the database carries the session_part table
+// that newer opencode v2 builds write assistant parts into. Presence is a
+// generation marker only: older databases have no such table, and a migrated
+// database can carry the table while individual messages still keep their
+// parts inline, so the per-message check in queryMessagesV2 decides.
+func hasSessionParts(db *sql.DB) bool {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master
+		WHERE type = 'table' AND name = 'session_part'`).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
 // sessionStorage decides which session tables this database really uses. Both
 // generations can be present at once: a migrated database keeps the legacy
 // tables, and the fork stops writing them. Deciding by the newer timestamp
@@ -413,10 +438,17 @@ func isExtractionPipelineSession(msgs []models.Message) bool {
 
 // queryMessagesV2 reads the v2 message rows: one row per turn, with the parts in
 // data.content for an assistant turn and a plain text for a user or system turn.
+// Newer builds write assistant parts into session_part instead (data.content is
+// then always []), so a message with session_part rows emits those parts in
+// ordinal order and a message without them falls back to the inline content.
 // The mapper works one part per entry, so a turn becomes as many entries as it
 // carries parts. Row types that are not conversation (idle, compaction,
 // model-switched, ...) produce no messages.
 func (s *OpencodeScanner) queryMessagesV2(db *sql.DB, sessionID string) ([]opencodeDBMessage, error) {
+	// Checked before the session_message query: with the pool pinned to one
+	// connection, any query issued while a rows iterator is open deadlocks.
+	withParts := hasSessionParts(db)
+
 	rows, err := db.Query(`
 		SELECT id, type, time_created, data
 		FROM session_message
@@ -428,19 +460,50 @@ func (s *OpencodeScanner) queryMessagesV2(db *sql.DB, sessionID string) ([]openc
 	}
 	defer rows.Close()
 
-	var msgs []opencodeDBMessage
+	// Buffer the session_message rows before issuing any session_part query:
+	// MaybeScan pins the pool to one connection, so a nested query while the
+	// outer iterator is open would wait forever for that connection. The
+	// buffer holds one session's raw rows (bounded by the session's own size,
+	// written by the same user's opencode); the parsed messages are
+	// materialized the same way by mapOpencodeMessages and the archive export.
+	type msgRow struct {
+		id        string
+		typ       string
+		createdMs int64
+		data      string
+	}
+	var rowsBuf []msgRow
 	for rows.Next() {
-		var id, typ, data string
-		var createdMs int64
-		if err := rows.Scan(&id, &typ, &createdMs, &data); err != nil {
+		var r msgRow
+		if err := rows.Scan(&r.id, &r.typ, &r.createdMs, &r.data); err != nil {
 			return nil, fmt.Errorf("scan session_message: %w", err)
 		}
+		rowsBuf = append(rowsBuf, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read session_message: %w", err)
+	}
+	rows.Close()
+
+	var msgs []opencodeDBMessage
+	for _, r := range rowsBuf {
+		id, typ, createdMs, data := r.id, r.typ, r.createdMs, r.data
 		var payload struct {
 			Text    string           `json:"text"`
 			Content []opencodeDBPart `json:"content"`
 		}
 		if err := json.Unmarshal([]byte(data), &payload); err != nil {
 			return nil, fmt.Errorf("parse %s row: %w", typ, err)
+		}
+		if withParts && typ == "assistant" {
+			partMsgs, err := s.querySessionParts(db, id, sessionID, typ, createdMs)
+			if err != nil {
+				return nil, err
+			}
+			if len(partMsgs) > 0 {
+				msgs = append(msgs, partMsgs...)
+				continue
+			}
 		}
 		switch typ {
 		case "user", "system":
@@ -460,5 +523,218 @@ func (s *OpencodeScanner) queryMessagesV2(db *sql.DB, sessionID string) ([]openc
 			}
 		}
 	}
-	return msgs, rows.Err()
+	return msgs, nil
+}
+
+// querySessionParts reads one message's parts from session_part in ordinal
+// order. An empty result means the message keeps its parts inline (or carries
+// none) and the caller falls back to the inline payload. A part whose JSON
+// does not parse is skipped with a log line: one corrupt foreign row must not
+// abort the session read (and with it the watermark for every later session).
+func (s *OpencodeScanner) querySessionParts(db *sql.DB, messageID, sessionID, role string, createdMs int64) ([]opencodeDBMessage, error) {
+	rows, err := db.Query(`
+		SELECT data, COALESCE(call_id, '')
+		FROM session_part
+		WHERE message_id = ? AND session_id = ?
+		ORDER BY ordinal
+	`, messageID, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("query session_part for %s: %w", messageID, err)
+	}
+	defer rows.Close()
+
+	var msgs []opencodeDBMessage
+	ord := 0
+	for rows.Next() {
+		var data, callID string
+		if err := rows.Scan(&data, &callID); err != nil {
+			return nil, fmt.Errorf("scan session_part for %s: %w", messageID, err)
+		}
+		var part opencodeDBPart
+		if err := json.Unmarshal([]byte(data), &part); err != nil {
+			s.logf("opencode scanner: skip unparseable session_part for %s ordinal %d: %v", messageID, ord, err)
+			ord++
+			continue
+		}
+		if part.CallID == "" && callID != "" {
+			part.CallID = callID
+		}
+		msgs = append(msgs, opencodeDBMessage{
+			ID:        fmt.Sprintf("%s-%d", messageID, ord),
+			SessionID: sessionID,
+			Role:      role,
+			CreatedMs: createdMs,
+			Part:      part,
+		})
+		ord++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read session_part for %s: %w", messageID, err)
+	}
+	return msgs, nil
+}
+
+// sessionPartBackfillName is the schema_backfills marker prefix for the
+// one-time session_part backfill below. The marker is keyed per opencode
+// database (name + sourceKey): the scan watermark is per-sourceKey too, so
+// pointing yesmem at a different opencode.db must not skip its backfill
+// because another database's already ran.
+const sessionPartBackfillName = "opencode-session-part-v1"
+
+// maybeBackfillSessionParts rewinds the scan watermark and resets extraction
+// state for opencode sessions that were indexed while assistant parts lived in
+// session_part unread. It runs once per yesmem database, gated by the
+// schema_backfills marker, which is only set after the rewind and the resets
+// succeeded. A missing opencode database, or one without a session_part table,
+// has nothing to backfill — but a transient open/query error must not burn the
+// marker, so the backfill retries on the next scanner construction.
+//
+// The ordering is load-bearing: this runs in NewOpencodeScanner, before the
+// first MaybeScan. The incomplete-session check reads the stored messages,
+// which MaybeScan is about to replace with complete ones; after that the
+// truncated sessions would be indistinguishable from healthy ones.
+func (s *OpencodeScanner) maybeBackfillSessionParts() {
+	if s.store == nil {
+		return
+	}
+	applied, err := s.store.HasBackfill(sessionPartBackfillName + ":" + s.sourceKey)
+	if err != nil {
+		s.logf("opencode scanner: check session_part backfill marker: %v", err)
+		return
+	}
+	if applied {
+		return
+	}
+
+	// A database that does not exist yet must not burn the marker. Opening it
+	// would succeed (the driver creates the file) and read as an empty schema,
+	// which hasSessionParts reports as "no session_part table" — so the
+	// existence check runs before any open, and the backfill retries on the
+	// next scanner construction once the file appears.
+	if !fileExists(s.dbPath) {
+		s.logf("opencode scanner: session_part backfill skipped (no db file %s)", s.dbPath)
+		return
+	}
+
+	db, err := openOpencodeDB(s.dbPath)
+	if err != nil {
+		// No readable database yet: nothing to rewind, and the marker must
+		// survive until the database appears.
+		s.logf("opencode scanner: session_part backfill skipped (open): %v", err)
+		return
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	// No session_part table yet: the host has not migrated. Do not burn the
+	// marker — a later migration must still get its backfill.
+	if !hasSessionParts(db) {
+		s.logf("opencode scanner: session_part backfill deferred (no session_part table yet)")
+		return
+	}
+	// Storage still follows the legacy tables (v1 newer): the v2 sessions
+	// holding parts are not being read yet. Defer without marking — when the
+	// host flips to v2, the backfill runs then.
+	if sessionStorage(db) != "v2" {
+		s.logf("opencode scanner: session_part backfill deferred (storage still v1)")
+		return
+	}
+
+	// Sessions that have session_part parts, with their update time: the
+	// rewind target is the oldest of them, so the next scan re-indexes every
+	// one. Resumed pre-migration sessions also gained parts, so the oldest can
+	// be far in the past — that is the point: those were indexed truncated too.
+	// The rewind necessarily re-scans the tail from that point (watermark is a
+	// single cursor, not per-session): one-time, marker-gated, and the rescan
+	// restores identical content for untouched sessions.
+	rows, err := db.Query(`SELECT DISTINCT sv.id, sv.time_updated
+		FROM session_v2 sv
+		JOIN session_message sm ON sm.session_id = sv.id
+		JOIN session_part sp ON sp.message_id = sm.id AND sp.session_id = sv.id
+		ORDER BY sv.time_updated, sv.id`)
+	if err != nil {
+		s.logf("opencode scanner: session_part backfill query: %v", err)
+		return
+	}
+	defer rows.Close()
+
+	type partSession struct {
+		id      string
+		updated int64
+	}
+	var partSessions []partSession
+	for rows.Next() {
+		var ps partSession
+		if err := rows.Scan(&ps.id, &ps.updated); err != nil {
+			s.logf("opencode scanner: session_part backfill scan: %v", err)
+			return
+		}
+		partSessions = append(partSessions, ps)
+	}
+	if err := rows.Err(); err != nil {
+		s.logf("opencode scanner: session_part backfill read: %v", err)
+		return
+	}
+	rows.Close()
+
+	if len(partSessions) == 0 {
+		if err := s.store.MarkBackfill(sessionPartBackfillName + ":" + s.sourceKey); err != nil {
+			s.logf("opencode scanner: mark session_part backfill: %v", err)
+		}
+		return
+	}
+
+	// Reset extraction only where the stored messages lack assistant rows:
+	// those sessions were extracted from user-only content. Healthy sessions
+	// keep extracted_at so the LLM budget is not spent re-extracting them.
+	for _, ps := range partSessions {
+		normID := models.NormalizeSessionID(models.SourceAgentOpencode, ps.id)
+		sess, err := s.store.GetSession(normID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				// Never indexed: nothing to reset; the rewind below still
+				// schedules its first indexing.
+				continue
+			}
+			// A real store error must not be swallowed into a burned marker:
+			// abort without marking so the next construction retries.
+			s.logf("opencode scanner: backfill session %q: %v", normID, err)
+			return
+		}
+		if sess == nil {
+			continue
+		}
+		hasAssistant, err := s.store.SessionHasAssistantMessage(normID)
+		if err != nil {
+			s.logf("opencode scanner: backfill session %q assistant check: %v", normID, err)
+			return
+		}
+		if !hasAssistant {
+			if err := s.store.ResetSessionExtracted(normID); err != nil {
+				s.logf("opencode scanner: backfill reset %q: %v", normID, err)
+				return
+			}
+		}
+	}
+
+	// Rewind the durable cursor (and the in-memory copy) to just before the
+	// oldest session_part session, if the cursor sits at or past it.
+	minUpdatedMs := partSessions[0].updated
+	if s.lastScanAt.UnixMilli() >= minUpdatedMs {
+		rewoundMs := minUpdatedMs - 1
+		if err := s.store.SetOpencodeScanState(s.sourceKey, storage.OpencodeScanState{
+			LastUpdatedMs: rewoundMs, LastSessionID: "",
+		}); err != nil {
+			s.logf("opencode scanner: backfill rewind persist: %v", err)
+			return
+		}
+		s.lastScanAt = time.UnixMilli(rewoundMs)
+		s.lastSessionID = ""
+	}
+
+	if err := s.store.MarkBackfill(sessionPartBackfillName + ":" + s.sourceKey); err != nil {
+		s.logf("opencode scanner: mark session_part backfill: %v", err)
+		return
+	}
+	s.logf("opencode scanner: session_part backfill rewound watermark to %d for %d sessions", minUpdatedMs-1, len(partSessions))
 }

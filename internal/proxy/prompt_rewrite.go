@@ -129,12 +129,13 @@ REPL-native classic tools: under CLAUDE_CODE_REPL=true, Read/Glob/Grep/Bash live
 }
 
 // InjectOutputDiscipline appends a system block tagged
-// [yesmem-output-discipline] that restores terse-output rules removed from
-// Claude Code's `# Output efficiency` and `# Tone and style` sections during
-// the 2026-03→04 prompt redesign, and reinforces the
-// "don't narrate internal deliberation" rule.
+// [yesmem-output-discipline] that restores direct-answer discipline removed
+// from Claude Code's `# Output efficiency` and `# Tone and style` sections
+// during the 2026-03→04 prompt redesign, relaxed 2026-12-10 so response
+// length follows the question instead of fixed sentence clamps, and
+// reinforces the "don't narrate internal deliberation" rule.
 func InjectOutputDiscipline(req map[string]any) {
-	const discipline = `Before tool actions: one-sentence status of what you are about to do ("Reading X", "Running Y"). Before text-only answers: start with the content directly, no framing sentence ("Here is...", "Session with 543 messages —"). No multi-sentence preamble describing reasoning. No visible skill-eval blocks or meta-commentary on your own deliberation — evaluation is mental. Keep end-of-turn summaries to 1-2 sentences or omit if output state is already visible. Simple questions get direct answers, no headers or sections for trivial content. For exploratory questions ("what if", "how would you"): 2-3 sentences with recommendation + main tradeoff, redirectable. Do not create planning, decision, or analysis documents unless the user explicitly asks, or you are in an active set_plan/update_plan flow where the document is part of plan persistence. Do not echo injected timestamps or [msg:N] markers at the start of your responses — the proxy-injected [HH:MM:SS] [msg:N] [+delta] is for reference, never repeat it.`
+	const discipline = `Before tool actions: one-sentence status of what you are about to do ("Reading X", "Running Y"). Before text-only answers: start with the content directly, no framing sentence ("Here is...", "Session with 543 messages —"). No multi-sentence preamble describing reasoning. No visible skill-eval blocks or meta-commentary on your own deliberation — evaluation is mental. Match response length to the question: brief and direct for simple questions, fuller when the question carries weight or the situation has room — depth is fidelity, not padding. Keep end-of-turn summaries proportionate: state the outcome in one or two sentences when the output state is already visible, and expand only when the reader needs the reasoning, evidence, or caveats to follow. For exploratory questions ("what if", "how would you"): give a recommendation with the main tradeoff and enough context to redirect it, without forcing a fixed sentence count. Do not create planning, decision, or analysis documents unless the user explicitly asks, or you are in an active set_plan/update_plan flow where the document is part of plan persistence. Do not echo injected timestamps or [msg:N] markers at the start of your responses — the proxy-injected [HH:MM:SS] [msg:N] [+delta] is for reference, never repeat it.`
 	ReplaceSystemBlock(req, "yesmem-output-discipline", discipline)
 }
 

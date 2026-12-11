@@ -35,10 +35,14 @@ type openAIRequestContext struct {
 	EstimatedTokens int
 	MessageCount    int
 	Subagent        bool
-	SawtoothCutoff  int    // raw index where frozen stubs end (= fresh tail start)
-	SawtoothStubs   int    // number of frozen stubs in combined array
-	RawMsgCount     int    // total messages before sawtooth compaction
-	LoopWarning     string // stashed by loop detection, merged into TimestampMeta during entry assembly
+	SawtoothCutoff  int // raw index where frozen stubs end (= fresh tail start)
+	SawtoothStubs   int // number of frozen stubs in combined array
+	RawMsgCount     int // total messages before sawtooth compaction
+	// SawtoothCollapsed marks a request whose prefix was replaced by stubs. The
+	// response's token count then describes the substituted payload, not the
+	// client's history, and must not be reused as a total for the raw array.
+	SawtoothCollapsed bool
+	LoopWarning       string // stashed by loop detection, merged into TimestampMeta during entry assembly
 	// ChannelID is the mailbox this request reads its channel messages under.
 	// ThreadID stays the cache key; the two only differ for a client that sends
 	// no session header and whose session was resolved from its process (codex),
@@ -176,7 +180,7 @@ func (s *Server) prepareOpenAIRequestContext(req map[string]any, reqIdx int, hea
 		ctx.ThreadID = prefix + DeriveThreadID(req)
 	}
 
-	ctx.Retry = s.isRetry(fp)
+	ctx.Retry = s.isRetryFor(ctx.ThreadID, fp)
 	return ctx
 }
 
@@ -272,8 +276,34 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 	// Claude-only blocks are gated via profile (Pf.Codex never has ToolPrefs/DelegationContract set):
 	//   InjectDelegationContract → only in Claude profile (mentions Opus/Sonnet/Haiku)
 
+	// Pattern recorder: the same call the Anthropic path makes (proxy.go's
+	// detectReplPatternSuggestion call), and in the same order — record first,
+	// then let the capability stage below propose something, so a shape that
+	// crosses the threshold in this very turn can be suggested in this turn.
+	// This wire carries tool calls as tool_calls with a JSON-string arguments
+	// blob, but translateOpenAIToAnthropic has already mapped them into tool_use
+	// blocks, so the recorder reads one shape on both wires instead of a second
+	// dialect. Until 10.12.2026 this pipeline made the call nowhere, which is why
+	// a deployed opencode session on the gateway provider recorded nothing
+	// (#134494). The activity gate inside the detector keeps a turn without shell
+	// or Code-Mode work free of any daemon call.
+	//
+	// The !ctx.Retry gate mirrors the Anthropic !isRetryReq. It is live on this
+	// wire since ctx.Retry is decided by s.isRetryFor, the per-thread form of the
+	// retry slot (ops.go): a duplicated body — a client resend after a timeout —
+	// is recognised as a retry and not recorded a second time, which would inflate
+	// the count that decides when a suggestion fires.
+	if !ctx.Retry {
+		detectReplPatternSuggestion(messages, daemonProject(ctx.Project, ctx.ProjectDir), s.queryDaemon)
+	}
+	// Marked before the subagent return below so a subagent turn is covered too,
+	// and before forwarding, exactly as handleMessages marks its slot.
+	if !ctx.Retry {
+		s.markRequestFor(ctx.ThreadID, ctx.Fingerprint)
+	}
+
 	// Inject opencode capability catalog (active caps with execute_cap instructions)
-	s.injectOpencodeCapabilitiesCatalog(req, ctx.ThreadID, daemonProject(ctx.Project, ctx.ProjectDir))
+	s.injectOpencodeCapabilitiesCatalog(req, ctx)
 
 	messages, _ = req["messages"].([]any)
 	overhead := s.measureOverhead(req)
@@ -351,12 +381,15 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 	ctx.RawMsgCount = len(messages)
 
 	if s.cfg.SawtoothEnabled && s.frozenStubs != nil && s.sawtoothTrigger != nil {
-		frozen := s.frozenStubs.Get(ctx.ThreadID, messages)
+		frozen := s.frozenStubFor(ctx.ThreadID, messages)
 		if frozen != nil {
 			freshMessages := messages[frozen.Cutoff:]
 			freshTokens := s.countMessageTokens(freshMessages)
 			combinedTokens := frozen.Tokens + freshTokens + overhead
-			if combinedTokens > s.effectiveTokenThreshold(ctx.ThreadID, model) {
+			// Same rule as the Anthropic path: the expiry decision is made in API
+			// token units, so an overvalued estimate cannot keep re-freezing a
+			// prefix that already sits below the threshold.
+			if s.frozenPrefixExpired(ctx.ReqIdx, ctx.Project, ctx.ThreadID, model, totalTokens, frozen.Tokens, freshTokens, overhead) {
 				s.invalidateThreadCaches(ctx.ThreadID, ctx.Project, extractWorkingDirectory(req), model)
 				frozen = nil
 			} else {
@@ -402,6 +435,7 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 	}
 
 	messages, _ = req["messages"].([]any)
+	ctx.SawtoothCollapsed = ctx.SawtoothStubs > 0
 
 	assocContext := ""
 	_ = messages // keep for when injections are re-enabled
@@ -983,16 +1017,79 @@ func upstreamErrForLog(err error) string {
 	return oneLineForJournal(err.Error())
 }
 
-func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.Request, body []byte, reqIdx int, toolUseIDs []string, project string, threadID string, estimatedTokens, msgCount int, isSubagent bool, parser openAIUsageParser) {
+// sentMessageCount returns the number of messages an outbound body actually
+// carries, falling back to the caller's count when the body has none (a
+// non-chat payload, an unparsable body). The distinction matters after a
+// collapse: the caller's count describes the client's history, the body the
+// payload the model will see.
+func sentMessageCount(body []byte, fallback int) int {
+	if len(body) == 0 {
+		return fallback
+	}
+	var envelope struct {
+		Messages []any `json:"messages"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || len(envelope.Messages) == 0 {
+		return fallback
+	}
+	return len(envelope.Messages)
+}
+
+// trimAPIVersionPrefix drops the request's API version when the upstream target
+// already carries a path. Two segments would otherwise pile up: a target ending
+// in /v1beta plus /v1beta/interactions becomes /v1beta/v1beta/interactions. The
+// longer prefix is tried first, because "/v1beta" also starts with "/v1".
+func trimAPIVersionPrefix(requestURI, targetURL string) string {
+	idx := strings.Index(targetURL, "://")
+	if idx < 0 || !strings.Contains(targetURL[idx+3:], "/") {
+		return requestURI
+	}
+	for _, prefix := range []string{"/v1beta", "/v1"} {
+		if requestURI == prefix || strings.HasPrefix(requestURI, prefix+"/") {
+			return strings.TrimPrefix(requestURI, prefix)
+		}
+	}
+	return requestURI
+}
+
+// forwardRoute overrides the upstream and the model a forwarded request is
+// resolved to. The Gemini adapter sets both: its model names the route, and its
+// upstream is neither the OpenAI nor the Anthropic target.
+type forwardRoute struct {
+	TargetURL string // empty: resolve from the body's model
+	Model     string // empty: read from the body
+	// SkipFork disables the forked-agent trigger: forkCloneFor only understands
+	// the chat-completions and Responses bodies, and a Gemini body carries an
+	// "input" array that would be translated as if it were the Responses wire.
+	SkipFork bool
+}
+
+func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.Request, body []byte, reqIdx int, toolUseIDs []string, project string, threadID string, estimatedTokens, msgCount int, isSubagent bool, collapsed bool, parser openAIUsageParser) {
+	s.forwardWithRoute(w, origReq, body, reqIdx, toolUseIDs, project, threadID, estimatedTokens, msgCount, isSubagent, collapsed, parser, forwardRoute{})
+}
+
+func (s *Server) forwardWithRoute(w http.ResponseWriter, origReq *http.Request, body []byte, reqIdx int, toolUseIDs []string, project string, threadID string, estimatedTokens, msgCount int, isSubagent bool, collapsed bool, parser openAIUsageParser, route forwardRoute) {
 	// Debug: dump forwarded request body for inspection (enable with YESMEM_PROXY_DEBUG=1)
 	if p := writeDebugDump(s.cfg.DataDir, threadID, dumpKindBody, reqIdx, body); p != "" {
 		s.logger.Printf("[req %d] body-dump %dk to %s", reqIdx, len(body)/1024, p)
 	}
 
-	model := extractModelFromBody(body)
-	targetURL := s.resolveOpenAITarget(model)
+	// The token bookkeeping has to describe the payload that actually goes out, not
+	// the client's array: after a collapse the two differ by the whole archived
+	// part, and a stored total naming the larger array makes the next estimate too
+	// small by exactly that difference.
+	sentMsgCount := sentMessageCount(body, msgCount)
+
+	model := route.Model
+	if model == "" {
+		model = extractModelFromBody(body)
+	}
+	targetURL := route.TargetURL
 	if targetURL == "" {
-		targetURL = "https://api.openai.com"
+		targetURL = s.resolveOpenAITarget(model)
+		if targetURL == "" {
+			targetURL = "https://api.openai.com"
+		}
 	}
 
 	// Strip provider prefix from model name. opencode sends "providerID/modelID"
@@ -1004,12 +1101,10 @@ func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.
 		model = stripped
 	}
 	// When the upstream target has its own path component (e.g. https://api.z.ai/api/paas/v4),
-	// strip /v1 from the request URI to avoid double path segments (v4/v1/chat/completions).
-	// For plain host targets (e.g. https://api.deepseek.com), /v1 is correct.
-	requestURI := origReq.URL.RequestURI()
-	if idx := strings.Index(targetURL, "://"); idx >= 0 && strings.Contains(targetURL[idx+3:], "/") {
-		requestURI = strings.TrimPrefix(requestURI, "/v1")
-	}
+	// the request's API version goes away to avoid a doubled segment
+	// (v4/v1/chat/completions, v1beta/v1beta/interactions). For host-only targets
+	// (e.g. https://api.deepseek.com) the version stays part of the path.
+	requestURI := trimAPIVersionPrefix(origReq.URL.RequestURI(), targetURL)
 
 	proxyReq, err := http.NewRequestWithContext(origReq.Context(), origReq.Method, targetURL+requestURI, bytes.NewReader(body))
 	if err != nil {
@@ -1102,7 +1197,13 @@ func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.
 			go s.trackStreamState(threadID, false, int64(len(bodyBytes)), isSub, project, parentThread)
 		}
 
-		s.trackOpenAINonStreamingUsage(reqIdx, bodyBytes, threadID, project, estimatedTokens, msgCount)
+		if p, ok := parser.(nonStreamUsageParser); ok {
+			nonStreamUsage := &UsageTracker{}
+			p.ParseNonStreamUsage(nonStreamUsage, bodyBytes)
+			s.finalizeOpenAIUsage(reqIdx, threadID, project, estimatedTokens, sentMsgCount, collapsed, nonStreamUsage, model, "")
+		} else {
+			s.trackOpenAINonStreamingUsage(reqIdx, bodyBytes, threadID, project, estimatedTokens, sentMsgCount, collapsed)
+		}
 		return
 	}
 
@@ -1154,11 +1255,7 @@ func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.
 		go s.trackStreamState(threadID, false, totalClientBytes, isSub, project, parentThread)
 	}
 
-	var fwdModel struct {
-		Model string `json:"model"`
-	}
-	json.Unmarshal(body, &fwdModel)
-	s.finalizeOpenAIUsage(reqIdx, threadID, project, estimatedTokens, msgCount, usage, fwdModel.Model, rlJSON)
+	s.finalizeOpenAIUsage(reqIdx, threadID, project, estimatedTokens, sentMsgCount, collapsed, usage, model, rlJSON)
 
 	// Fire forked agents (async, fire-and-forget) — same logic as proxy_forward.go.
 	// A subagent request never reaches the fork state: it shares the parent's
@@ -1169,7 +1266,7 @@ func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.
 	// pipeline already handles as a subagent (ctx.Subagent, e.g. a Haiku model)
 	// does not fork either, which matches the rest of the pipeline (see the
 	// early return in runOpenAIParityPipeline).
-	if !isSubagent && usage.Complete && usage.CacheReadInputTokens > 0 && !s.forkState.IsDisabled(threadID) && isRealUserSession(threadID) {
+	if !route.SkipFork && !isSubagent && usage.Complete && usage.CacheReadInputTokens > 0 && !s.forkState.IsDisabled(threadID) && isRealUserSession(threadID) {
 		totalTokens := usage.TotalInputTokens()
 		cacheRatio := 0.0
 		if totalTokens > 0 {
@@ -1239,7 +1336,7 @@ func (s *Server) forwardOpenAIWithTracking(w http.ResponseWriter, origReq *http.
 	}
 }
 
-func (s *Server) trackOpenAINonStreamingUsage(reqIdx int, body []byte, threadID string, project string, estimatedTokens, msgCount int) {
+func (s *Server) trackOpenAINonStreamingUsage(reqIdx int, body []byte, threadID string, project string, estimatedTokens, msgCount int, collapsed bool) {
 	var parsed struct {
 		Model string         `json:"model"`
 		Usage map[string]any `json:"usage"`
@@ -1288,10 +1385,10 @@ func (s *Server) trackOpenAINonStreamingUsage(reqIdx int, body []byte, threadID 
 			u.CacheReadInputTokens = int(v)
 		}
 	}
-	s.finalizeOpenAIUsage(reqIdx, threadID, project, estimatedTokens, msgCount, u, parsed.Model, "")
+	s.finalizeOpenAIUsage(reqIdx, threadID, project, estimatedTokens, sentMessageCount(body, msgCount), collapsed, u, parsed.Model, "")
 }
 
-func (s *Server) finalizeOpenAIUsage(reqIdx int, threadID string, project string, estimatedTokens, msgCount int, usage *UsageTracker, model string, rlJSON string) {
+func (s *Server) finalizeOpenAIUsage(reqIdx int, threadID string, project string, estimatedTokens, msgCount int, collapsed bool, usage *UsageTracker, model string, rlJSON string) {
 	if usage == nil || (usage.TotalInputTokens() == 0 && usage.OutputTokens == 0) {
 		return
 	}
@@ -1300,7 +1397,7 @@ func (s *Server) finalizeOpenAIUsage(reqIdx int, threadID string, project string
 		s.logger.Printf("%s %s", fmtReq(reqIdx, s.version), usage.LogLine(reqIdx, 0, estimatedTokens, threadID))
 	}
 	if s.cfg.SawtoothEnabled && threadID != "" && s.sawtoothTrigger != nil {
-		s.sawtoothTrigger.UpdateAfterResponse(threadID, usage.TotalInputTokens(), msgCount)
+		s.sawtoothTrigger.UpdateAfterResponse(threadID, usage.TotalInputTokens(), msgCount, collapsed)
 	}
 
 	if threadID != "" && s.cfg.DataDir != "" {
@@ -1355,6 +1452,13 @@ func (s *Server) finalizeOpenAIUsage(reqIdx int, threadID string, project string
 type openAIUsageParser interface {
 	ParseUsage(usage *UsageTracker, data []byte)
 	ParseAnnotation(data []byte, accum *strings.Builder, done *bool, maxLen int)
+}
+
+// nonStreamUsageParser is the optional companion for non-streamed responses:
+// an adapter whose usage object is not OpenAI's reads it itself instead of going
+// through trackOpenAINonStreamingUsage.
+type nonStreamUsageParser interface {
+	ParseNonStreamUsage(usage *UsageTracker, data []byte)
 }
 
 type chatCompletionsParser struct{}

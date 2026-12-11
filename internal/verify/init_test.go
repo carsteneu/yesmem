@@ -60,6 +60,35 @@ func detectionNamed(t *testing.T, detections []InitDetection, name string) InitD
 	return InitDetection{}
 }
 
+// Detection is catalog data: a language the operator added is proposed without a
+// line of Go code for it.
+func TestInitDetectsALanguageOnlyTheCatalogKnows(t *testing.T) {
+	repo := initRepo(t, "detect-rust")
+	writeManifest(t, repo, "Cargo.toml", "[package]\nname = \"example\"\n")
+
+	catalog := append(claimtypes.BuiltinCatalog(), claimtypes.CatalogEntry{
+		Language: engine.Language{
+			Name:               "rust",
+			Extensions:         []string{".rs"},
+			TestFilePatterns:   []string{`_test\.rs$`},
+			TestCommand:        "cargo test --offline",
+			BuildErrorPatterns: []string{`(?m)^error\[E\d+\]`},
+		},
+		Detect: &claimtypes.DetectRule{Files: []string{"Cargo.toml"}},
+	})
+	detections, notes := detectLanguages(repo, catalog)
+	if len(notes) != 0 {
+		t.Fatalf("notes = %v, want none", notes)
+	}
+	detection := detectionNamed(t, detections, "rust")
+	if detection.Manifest != "Cargo.toml" {
+		t.Errorf("manifest = %q, want Cargo.toml", detection.Manifest)
+	}
+	if detection.Language.TestCommand != "cargo test --offline" {
+		t.Errorf("test command = %q, want the catalogued one", detection.Language.TestCommand)
+	}
+}
+
 // A go.mod is the whole statement needed here: the built-in Go entry is the
 // proposal, because it is the entry this repository's own verifications already
 // run with, sandbox bridge included.
@@ -67,7 +96,7 @@ func TestInitDetectsGoFromItsManifest(t *testing.T) {
 	repo := initRepo(t, "detect-go")
 	writeManifest(t, repo, "go.mod", "module example.com/project\n\ngo 1.22\n")
 
-	detections, notes := detectLanguages(repo, claimtypes.DefaultLanguages())
+	detections, notes := detectLanguages(repo, claimtypes.BuiltinCatalog())
 	if len(notes) != 0 {
 		t.Fatalf("notes = %v, want none", notes)
 	}
@@ -92,7 +121,7 @@ func TestInitDetectsPHPOnlyWithItsVendorTree(t *testing.T) {
 	repo := initRepo(t, "detect-php")
 	writeManifest(t, repo, "composer.json", `{"require-dev":{"phpunit/phpunit":"^10.0"}}`)
 
-	detections, notes := detectLanguages(repo, claimtypes.DefaultLanguages())
+	detections, notes := detectLanguages(repo, claimtypes.BuiltinCatalog())
 	if len(detections) != 0 {
 		t.Fatalf("detections = %+v, want none without vendor/bin/phpunit", detections)
 	}
@@ -106,7 +135,7 @@ func TestInitDetectsPHPWithItsVendorTree(t *testing.T) {
 	writeManifest(t, repo, "composer.json", `{"require-dev":{"phpunit/phpunit":"^10.0"}}`)
 	writeManifest(t, repo, "vendor/bin/phpunit", "#!/bin/sh\nexit 0\n")
 
-	detections, notes := detectLanguages(repo, claimtypes.DefaultLanguages())
+	detections, notes := detectLanguages(repo, claimtypes.BuiltinCatalog())
 	if len(notes) != 0 {
 		t.Fatalf("notes = %v, want none", notes)
 	}
@@ -122,7 +151,7 @@ func TestInitDetectsNodeUsesItsTestScript(t *testing.T) {
 	repo := initRepo(t, "detect-node")
 	writeManifest(t, repo, "package.json", `{"scripts":{"test":"node --test"}}`)
 
-	detections, notes := detectLanguages(repo, claimtypes.DefaultLanguages())
+	detections, notes := detectLanguages(repo, claimtypes.BuiltinCatalog())
 	if len(notes) != 0 {
 		t.Fatalf("notes = %v, want none", notes)
 	}
@@ -140,7 +169,7 @@ func TestInitDoesNotProposeTheNpmPlaceholderScript(t *testing.T) {
 	writeManifest(t, repo, "package.json",
 		`{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}`)
 
-	detections, notes := detectLanguages(repo, claimtypes.DefaultLanguages())
+	detections, notes := detectLanguages(repo, claimtypes.BuiltinCatalog())
 	if len(detections) != 0 {
 		t.Fatalf("detections = %+v, want none for npm's placeholder script", detections)
 	}
@@ -153,10 +182,44 @@ func TestInitDetectsPython(t *testing.T) {
 	repo := initRepo(t, "detect-python")
 	writeManifest(t, repo, "requirements.txt", "pytest==8.0.0\n")
 
-	detections, _ := detectLanguages(repo, claimtypes.DefaultLanguages())
+	detections, _ := detectLanguages(repo, claimtypes.BuiltinCatalog())
 	detection := detectionNamed(t, detections, "python")
 	if detection.Language.TestCommand != "python3 -m pytest -q" {
 		t.Errorf("test command = %q", detection.Language.TestCommand)
+	}
+}
+
+// The proof has to say what kept it from deciding anything about the code: a
+// sandbox that never started, or a pass outside the sandbox, is an environment
+// gap; a red suite is the command's own answer and not the machine's.
+func TestTheProofSeparatesAnEnvironmentGapFromARedTest(t *testing.T) {
+	cases := []struct {
+		name    string
+		proof   InitProof
+		wantGap bool
+	}{
+		{name: "never started", proof: InitProof{Reason: "bubblewrap is not available in PATH"}, wantGap: true},
+		{name: "not sandboxed", proof: InitProof{Exit: 0, Sandboxed: false}, wantGap: true},
+		{name: "red suite", proof: InitProof{Exit: 1, Sandboxed: true, Output: "FAIL"}, wantGap: false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			repo := initRepo(t, "proof-class")
+			writeManifest(t, repo, "go.mod", "module example.com/project\n\ngo 1.22\n")
+
+			result, err := InitProfile(InitOptions{Repo: repo, Prove: func(engine.Language) InitProof {
+				return test.proof
+			}})
+			if err != nil {
+				t.Fatalf("InitProfile: %v", err)
+			}
+			if result.Proven == nil {
+				t.Fatal("no proof in the result")
+			}
+			if got := result.Proven.Class == ClassEnvironment; got != test.wantGap {
+				t.Errorf("class = %q, want an environment gap: %v", result.Proven.Class, test.wantGap)
+			}
+		})
 	}
 }
 
@@ -219,6 +282,17 @@ func TestInitWritesOnlyAfterAPassingProof(t *testing.T) {
 	}
 	if _, err := os.Stat(result.Written); err != nil {
 		t.Fatalf("written file does not exist: %v", err)
+	}
+	written, err := os.ReadFile(result.Written)
+	if err != nil {
+		t.Fatalf("read written profile: %v", err)
+	}
+	// A generated profile is a project profile. A catalog field in it would be
+	// refused when the project reads it back, so the writer must not emit one.
+	for _, forbidden := range []string{"detect:", "propose_only:"} {
+		if strings.Contains(string(written), forbidden) {
+			t.Errorf("the written profile carries the catalog field %q:\n%s", forbidden, written)
+		}
 	}
 
 	resolved, err := claimtypes.ResolveLanguages(repo, claimtypes.DefaultLanguages())

@@ -29,7 +29,7 @@ func TestLos56gCapsDirWatcherRefusesASymlinkedCapFile(t *testing.T) {
 		t.Fatalf("plant the link: %v", err)
 	}
 
-	got := NewCapsDirWatcher().ScanChanged(watched)
+	got := NewCapsDirWatcher().ScanChanged(watched, false)
 
 	if len(got) != 0 {
 		t.Errorf("the watcher imported %d cap(s) through a symlink, want 0", len(got))

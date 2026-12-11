@@ -27,6 +27,11 @@ type PreAdmissionResult struct {
 
 // CheckPreAdmission checks a learning against existing active learnings.
 func CheckPreAdmission(store *storage.Store, learning *models.Learning) PreAdmissionResult {
+	// Every comparison below runs against stored rows, and the store writes the
+	// annotated form. Comparing the raw text would miss the exact-hash gate and
+	// hand the decision to the weaker fuzzy phases.
+	learning.Content = textutil.AnnotateToolParamNames(learning.Content)
+
 	// Raw bash transcripts are session artifacts, not durable knowledge.
 	if textutil.IsRawBashTranscript(learning.Content) {
 		return PreAdmissionResult{Action: PreAdmissionSkip, Reason: "raw bash transcript"}

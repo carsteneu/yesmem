@@ -27,7 +27,8 @@ func TestLos57cProjectSaveDoesNotRetireGlobalCap(t *testing.T) {
 	seedCap(t, h, "los57c_legacy_global", "", "echo global", nil)
 	// Current global row: save_cap writes canonical_project "." for it.
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_saved_global", "description": "global", "scripts": los57cReplScript,
+		"scope": "user",
+		"name":  "los57c_saved_global", "description": "global", "scripts": los57cReplScript,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}
@@ -77,7 +78,8 @@ func TestLos57cGetCapsFindsGlobalCapsForAProjectCaller(t *testing.T) {
 	const globalScript = `[{"name":"los57c_global_run","kind":"tool","runtime":"repl","body":"async () => 1"}]`
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_global_tool", "description": "global tool", "scripts": globalScript,
+		"scope": "user",
+		"name":  "los57c_global_tool", "description": "global tool", "scripts": globalScript,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}
@@ -113,7 +115,8 @@ func TestLos57cGetCapsListsShadowedNameOnce(t *testing.T) {
 	proj := t.TempDir()
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_shadowed", "description": "global", "scripts": los57cReplScript,
+		"scope": "user",
+		"name":  "los57c_shadowed", "description": "global", "scripts": los57cReplScript,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}
@@ -187,7 +190,8 @@ func TestLos57cScopeUserConvertsTheProjectRowNotTheGlobalOne(t *testing.T) {
 	}
 	// The global row is the newer one, so list order alone would pick it.
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_convert", "description": "global", "scripts": los57cReplScript,
+		"scope": "user",
+		"name":  "los57c_convert", "description": "global", "scripts": los57cReplScript,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}
@@ -240,7 +244,8 @@ func TestLos57cOwnRowWinsOverANewerGlobalRow(t *testing.T) {
 		t.Fatalf("save own cap: %s", resp.Error)
 	}
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_order", "description": "GLOBAL", "scripts": los57cReplScript,
+		"scope": "user",
+		"name":  "los57c_order", "description": "GLOBAL", "scripts": los57cReplScript,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}
@@ -279,12 +284,16 @@ func TestLos57cRegisterCapsTagReachesTheGlobalRow(t *testing.T) {
 	const globalScript = `[{"name":"los57c_tagged_run","kind":"tool","runtime":"repl","body":"async () => 1"}]`
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_tagged", "description": "global", "scripts": globalScript, "tags": "web",
+		"scope": "user",
+		"name":  "los57c_tagged", "description": "global", "scripts": globalScript, "tags": "web",
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_tagged", "description": "own", "project": proj, "scripts": los57cReplScript,
+		// The tags are cleared explicitly: a project save inherits the fields it does
+		// not name from the cap it is a variant of, and this fixture needs a row that
+		// does NOT match the filter below.
+		"name": "los57c_tagged", "description": "own", "project": proj, "tags": "", "scripts": los57cReplScript,
 	}); resp.Error != "" {
 		t.Fatalf("save own cap: %s", resp.Error)
 	}
@@ -307,7 +316,8 @@ func TestLos57cGetCapsShortNameReachesOnlyGlobalCaps(t *testing.T) {
 	proj := t.TempDir()
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "los57c_short_global", "description": "global", "scripts": los57cReplScript,
+		"scope": "user",
+		"name":  "los57c_short_global", "description": "global", "scripts": los57cReplScript,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}

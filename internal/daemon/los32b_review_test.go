@@ -134,6 +134,7 @@ func TestFormatCheckMessagesResult_DefangsAForgedDialogLineInTheBody(t *testing.
 func TestHandleSaveCap_IgnoresAnInlineCommentForTheBashStoreCall(t *testing.T) {
 	h, s := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "inline_comment",
 		"description": "mentions the primitive after code",
 		"scripts":     los32bScriptsParam(t, "bash", "echo ok # store the result first\n"),
@@ -156,6 +157,7 @@ func TestHandleSaveCap_IgnoresAnInlineCommentForTheBashStoreCall(t *testing.T) {
 func TestHandleSaveCap_IgnoresACommandVProbeForTheBashStoreCall(t *testing.T) {
 	h, s := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "probe_only",
 		"description": "probes for the function",
 		"scripts":     los32bScriptsParam(t, "bash", "command -v store >/dev/null\n"),
@@ -233,7 +235,7 @@ func TestHandleSaveCap_ImportLandsAtOrAboveItsSourceRevision(t *testing.T) {
 		t.Fatalf("repair save: %s", resp.Error)
 	}
 	repaired := storedCapMeta(t, s, "gap")
-	if err := WriteCapToDisk(*repaired, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(*repaired, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("export: %v", err)
 	}
 
@@ -341,6 +343,7 @@ func TestCapProposalDecide_AcceptCarriesActionsAndRequires(t *testing.T) {
 	saveResp := h.Handle(Request{
 		Method: "save_cap",
 		Params: map[string]any{
+			"scope":       "user",
 			"name":        "declared_proposal",
 			"description": "declares its adapters",
 			"scripts":     los32bScriptsParam(t, "bash", "store '{\"op\":\"query\"}'\n"),
@@ -355,7 +358,8 @@ func TestCapProposalDecide_AcceptCarriesActionsAndRequires(t *testing.T) {
 	propID := seedCapProposed(t, h, "declared_proposal", "store '{\"op\":\"query\",\"limit\":1}'\n")
 	resp := h.Handle(Request{
 		Method: "cap_proposal_decide",
-		Params: map[string]any{"id": float64(propID), "decision": "accept"},
+		Params: map[string]any{
+			"scope": "user", "id": float64(propID), "decision": "accept"},
 	})
 	if resp.Error != "" {
 		t.Fatalf("accept: %s", resp.Error)
@@ -481,7 +485,7 @@ func TestHandleSaveCap_LowerBundleRevisionStillReachesTheDisk(t *testing.T) {
 			t.Fatalf("repair %d: %s", i, resp.Error)
 		}
 		repaired := storedCapMeta(t, s, "lower")
-		if err := WriteCapToDisk(*repaired, "", dir, nil, ProfileStandard); err != nil {
+		if err := WriteCapToDisk(*repaired, "", dir, nil, ProfileStandard, false); err != nil {
 			t.Fatalf("export %d: %v", i, err)
 		}
 	}
@@ -507,7 +511,7 @@ func TestHandleSaveCap_LowerBundleRevisionStillReachesTheDisk(t *testing.T) {
 		t.Fatalf("body = %q, want the bundled fix: a higher source revision must win", got)
 	}
 	// The row has to be exportable again, or the next start reads the repair back.
-	if err := WriteCapToDisk(*imported, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(*imported, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("export after the bundle import: %v", err)
 	}
 

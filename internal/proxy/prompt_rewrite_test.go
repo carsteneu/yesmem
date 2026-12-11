@@ -1031,3 +1031,23 @@ func TestInjectPersonaTone_Idempotent(t *testing.T) {
 		t.Errorf("expected exactly one [yesmem-tone] block, found %d", count)
 	}
 }
+
+func TestInjectOutputDiscipline_RelaxedLengthGuidance(t *testing.T) {
+	req := map[string]any{
+		"system": []any{
+			map[string]any{"type": "text", "text": "You are an assistant."},
+		},
+	}
+	InjectOutputDiscipline(req)
+	blocks := req["system"].([]any)
+	last := blocks[len(blocks)-1].(map[string]any)
+	text, _ := last["text"].(string)
+	if !strings.Contains(text, "Match response length to the question") {
+		t.Errorf("output-discipline should match length to the question, got: %s", text)
+	}
+	for _, clamp := range []string{"1-2 sentences or omit", "2-3 sentences with recommendation"} {
+		if strings.Contains(text, clamp) {
+			t.Errorf("output-discipline should no longer clamp with %q", clamp)
+		}
+	}
+}

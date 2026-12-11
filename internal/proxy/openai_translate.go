@@ -328,7 +328,9 @@ func translateMessages(msgs []OpenAIMessage) ([]any, error) {
 						id, _ := bm["id"].(string)
 						name, _ := bm["name"].(string)
 						input := bm["input"]
-						log.Printf("OPENAI-FWD: assistant tool_use in content id=%s name=%s", journalToken(id), journalToken(name))
+						if debugDumpsEnabled() {
+							log.Printf("OPENAI-FWD: assistant tool_use in content id=%s name=%s", journalToken(id), journalToken(name))
+						}
 						blocks = append(blocks, map[string]any{
 							"type":  "tool_use",
 							"id":    id,
@@ -363,7 +365,9 @@ func translateMessages(msgs []OpenAIMessage) ([]any, error) {
 			})
 
 		case "tool":
-			log.Printf("OPENAI-FWD: tool msg tool_call_id=%s content_type=%T", journalToken(msgs[i].ToolCallID), msgs[i].Content)
+			if debugDumpsEnabled() {
+				log.Printf("OPENAI-FWD: tool msg tool_call_id=%s content_type=%T", journalToken(msgs[i].ToolCallID), msgs[i].Content)
+			}
 			var toolBlocks []any
 			for i < len(msgs) && msgs[i].Role == "tool" {
 				content := openAIContentText(msgs[i].Content)

@@ -14,7 +14,7 @@ import (
 // the job path.
 func TestLos35eProjectBoundNoneCapIsRefusedOnExecute(t *testing.T) {
 	isolateHome(t)
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	project := t.TempDir()
 	los35bInsertCap(t, h, "los35e_proj_none_exec", project, "echo executed-unsandboxed", "none")
 
@@ -36,7 +36,7 @@ func TestLos35eProjectBoundNoneCapIsRefusedOnExecute(t *testing.T) {
 // every other test here.
 func TestLos35eProjectColumnAloneRefusesUnsandboxedExecute(t *testing.T) {
 	isolateHome(t)
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	project := t.TempDir()
 	insertCapRow(t, h, "los35e_proj_column_none", project, "echo executed-unsandboxed", "none", "user")
 
@@ -70,7 +70,7 @@ func TestLos35eUserScopedNoneCapStillRunsOnExecute(t *testing.T) {
 // placeholders, so the old order let a refused run leave its marks behind.
 func TestLos35eRefusedExecuteLeavesNoSandboxMarks(t *testing.T) {
 	home := isolateHome(t)
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	project := t.TempDir()
 	los35bInsertCap(t, h, "los35e_proj_none_marks", project, "echo executed", "none")
 

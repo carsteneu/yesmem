@@ -1,0 +1,114 @@
+# The built-in language catalog: the data the quality claims work with, and the
+# manifests init proposes from.
+#
+# This file is a default, not the whole story. The operator's own catalog
+# (verify-languages.yaml beside the daemon's database) is read on top of it, and
+# the project's .yesmem/verify.yaml on top of that. A language that is not here
+# therefore needs no change in this repository: an entry in either file covers its
+# files, and an entry in the catalog is what init proposes from.
+#
+# Every entry names its test file pattern and its build-error patterns: without
+# them a test file would be mutated and a build failure would be counted as a
+# killed mutant, which is the one error a quality claim must never make. A
+# language the operator's catalog adds has to bring both; the gate refuses an
+# entry that cannot supply them instead of degrading every claim about its files.
+#
+# detect says what makes init propose the entry: files (any one is enough),
+# require_files (all have to exist, else init explains what is missing) and
+# require_json_key (a JSON pointer that has to hold a real value, with the
+# placeholder strings that do not count). A broken detection rule is a schema
+# error, never a silent skip.
+languages:
+  - name: go
+    detect:
+      files: [go.mod]
+    source_extensions: [".go"]
+    test_file_patterns: ['_test\.go$']
+    test_command: go test ./...
+    coverage_command: go test -coverprofile=.yesmem-cover.out ./...
+    coverage_format: go-cover
+    coverage_artifact: .yesmem-cover.out
+    # The package header go prints before a compile error, and the "[build
+    # failed]" marker of the test summary. A plain "file.go:12:" line is NOT
+    # enough: a failing test prints its own file:line, and reading that as a
+    # build failure would drop a killed mutant.
+    build_error_patterns:
+      - '(?m)^# '
+      - '(?m)^\./[^\s:]*\.go:\d+(?::\d+)?: '
+      - '\[build failed\]'
+    # The sandbox hides the operator's home and has no network, so the module
+    # cache the host already has is the only thing that lets a suite compile at
+    # all. It is bound read-only: a verdict must not be able to write into it.
+    # The build cache is written instead, and {cache} is that decision in one
+    # place: the persistent root a project profile declares, or the checkout's
+    # own cache when it declares none. TMPDIR moves to the sandbox's private
+    # tmpfs, because a suite that binds a unix socket or derives a file name
+    # from its temp path fails on a deep host temp path for a reason the code
+    # never had.
+    sandbox_readonly:
+      - '{toolenv:GOMODCACHE}'
+    sandbox_env:
+      GOMODCACHE: '{toolenv:GOMODCACHE}'
+      GOCACHE: '{cache}'
+      TMPDIR: '/tmp'
+      GOFLAGS: '-mod=mod'
+      CGO_ENABLED: '0'
+    # The compiler the suite runs is a tool of the machine, not of the
+    # checkout: a host that keeps go outside the system paths (a version
+    # manager, a per-account install) would otherwise see the suite fail for a
+    # reason the code never had.
+    requires: [go]
+
+  - name: php
+    detect:
+      files: [composer.json]
+      # A composer.json without its vendor tree cannot be proved: the very
+      # first run of the proposed command would fail.
+      require_files: [vendor/bin/phpunit]
+    source_extensions: [".php"]
+    test_file_patterns: ['Test\.php$']
+    test_command: vendor/bin/phpunit
+    coverage_command: vendor/bin/phpunit --coverage-cobertura .yesmem-coverage.xml
+    coverage_format: cobertura
+    coverage_artifact: .yesmem-coverage.xml
+    build_error_patterns:
+      - '(?i)PHP Parse error'
+      - '(?i)PHP Fatal error:  Uncaught (?:Error|TypeError|ParseError)'
+      - '(?i)Cannot declare .* because the name is already in use'
+
+  # node is a proposal only: no project's quality claims run a JS suite unless
+  # the project says so. A package.json still makes init offer the entry, so the
+  # step from "detected" to "proven profile" is one command.
+  - name: node
+    propose_only: true
+    detect:
+      files: [package.json]
+      require_json_key:
+        file: package.json
+        key: scripts.test
+        # npm writes this placeholder into every new package.json and it exits
+        # non-zero by design: proposing "npm test" for it would write a profile
+        # that can only fail.
+        placeholders: ['no test specified']
+    source_extensions: [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"]
+    test_file_patterns: ['\.(?:test|spec)\.[cm]?[jt]sx?$']
+    # npm's own door, so the script under test is the project's, not one init
+    # picked. Coverage stays empty: which coverage tool a node project uses is
+    # not in the manifest, and a guessed command would be a claim nobody made.
+    test_command: npm test
+    build_error_patterns:
+      - '(?m)^SyntaxError:'
+      - '(?i)\berror TS\d+:'
+
+  - name: python
+    detect:
+      files: [pyproject.toml, requirements.txt, setup.py]
+    source_extensions: [".py"]
+    test_file_patterns: ['^test_.*\.py$', '_test\.py$']
+    test_command: python3 -m pytest -q
+    coverage_command: python3 -m pytest -q --cov-report=xml:.yesmem-coverage.xml
+    coverage_format: cobertura
+    coverage_artifact: .yesmem-coverage.xml
+    build_error_patterns:
+      - '(?i)\bSyntaxError\b'
+      - '(?i)\bIndentationError\b'

@@ -252,9 +252,6 @@ func TestWhoami_NoGuessing(t *testing.T) {
 	// (last writer wins across sessions): never report a window.
 	desk.unknown = false
 	desk.windows["0x6800004"] = LiveWindow{Desktop: 3, Pid: 100}
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "opencode:ses_a"
-	h.activeSessionMu.Unlock()
 	if m := whoamiOf(t, h, map[string]any{}); m["window"] != nil || m["desktop"] != nil {
 		t.Fatalf("fallback session reported a window: %v", m)
 	}
