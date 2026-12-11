@@ -259,6 +259,7 @@ func TestReworkRelaySilencesTheDoneVerifyLadder(t *testing.T) {
 	if resp := h.handleRelayAgent(map[string]any{"to": id, "content": "add the missing test"}); resp.Error != "" {
 		t.Fatalf("relay: %s", resp.Error)
 	}
+	waitForWrite(t, rec, "add the missing test")
 	before := len(contentWrites(rec))
 
 	h.checkOneDoneVerify(agent)

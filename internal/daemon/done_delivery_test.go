@@ -757,13 +757,12 @@ func TestDONEDeliveryDoesNotCountARunningPreCheck(t *testing.T) {
 	if !h.gateDoneVerify(*row, h.readAgentScratchpad(*row)) {
 		t.Fatal("gateDoneVerify = false, want true")
 	}
-	writes := contentWrites(rec)
-	if len(writes) == 0 {
-		t.Fatal("the agent was written nothing after the release")
-	}
 	// The payload already left, so the release is the ordinary one: it does not ask
 	// for a second send.
-	waitForWrite(t, rec, "DONE-VERIFIED")
+	release := waitForWrite(t, rec, "DONE-VERIFIED")
+	if strings.Contains(release, "Zustellung") {
+		t.Errorf("release %q asks for a payload that was delivered", release)
+	}
 	if state := h.doneGateVerifyStateFor(id); state == nil || state.Status != doneVerifyAccepted {
 		t.Errorf("state = %+v, want the accepted release", state)
 	}
