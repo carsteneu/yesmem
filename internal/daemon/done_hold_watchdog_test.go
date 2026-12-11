@@ -113,7 +113,7 @@ func TestHoldWatchdogEscalatesAnUndecidedHold(t *testing.T) {
 	repo, _, _ := claimsRepo(t)
 
 	agent := withheldDONE(t, h, s, "held-silent", repo)
-	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneVerifyMaxWait()-time.Minute))
+	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneHoldWindow()-time.Minute))
 	before := len(orchestratorMessages(t, s, agent.CallerSession))
 
 	h.checkDONEHoldWatchdog()
@@ -152,7 +152,7 @@ func TestHoldSurvivesADaemonRestart(t *testing.T) {
 	repo, _, _ := claimsRepo(t)
 
 	agent := withheldDONE(t, h, s, "held-restart", repo)
-	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneVerifyMaxWait()-time.Minute))
+	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneHoldWindow()-time.Minute))
 
 	// The restart: a new handler, the same store, no in-memory state.
 	resetDoneGateVerifyStates()
