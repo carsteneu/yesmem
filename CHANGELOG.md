@@ -5,7 +5,7 @@ All notable changes to YesMem are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.6.0] - 2026-12-11
 
 ### Added
 
@@ -11274,7 +11274,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add comprehensive tests for generator and storage
 
 
-[Unreleased]: https://github.com/carsteneu/yesmem/compare/v2.5.1...HEAD
+[Unreleased]: https://github.com/carsteneu/yesmem/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/carsteneu/yesmem/compare/v2.5.1...v2.6.0
 [2.5.1]: https://github.com/carsteneu/yesmem/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/carsteneu/yesmem/compare/v2.4.2...v2.5.0
 [2.4.2]: https://github.com/carsteneu/yesmem/compare/v2.3.19...v2.4.2
