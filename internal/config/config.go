@@ -38,6 +38,7 @@ type Config struct {
 	ForkedAgents          ForkedAgentsConfig        `yaml:"forked_agents"`
 	DefaultSandboxProfile string                    `yaml:"default_sandbox_profile"`
 	CapsDir               string                    `yaml:"caps_dir"`
+	Caps                  CapsConfig                `yaml:"caps"`
 	SecretsSanitization   SecretsSanitizationConfig `yaml:"secrets_sanitization"`
 	RuleGuard             RuleGuardConfig           `yaml:"rule_guard"`
 	DoneVerify            DoneVerifyConfig          `yaml:"done_verify"`
@@ -45,6 +46,15 @@ type Config struct {
 	// Sessions with Project matching any of these paths are silently skipped.
 	// Example: ["/home", "/tmp"] prevents home-directory and temp-directory sessions.
 	ExcludeProjects []string `yaml:"exclude_projects"`
+}
+
+// CapsConfig controls how the cap catalog is evaluated.
+type CapsConfig struct {
+	// EnforceProjectSandbox refuses sandbox: none on a project-bound cap in
+	// every place that decides it: the CAP.md parser, save_cap, move_cap, the
+	// execute and scheduler run paths. Off by default — a project cap may run
+	// unsandboxed unless the operator asks for the lock.
+	EnforceProjectSandbox bool `yaml:"enforce_project_sandbox"`
 }
 
 // ModelPricing holds per-million-token pricing for a model.
@@ -58,6 +68,8 @@ type AgentsConfig struct {
 	Terminal               string `yaml:"terminal"`                 // Preferred terminal: ghostty, kitty, gnome-terminal, alacritty, wezterm, xterm. Empty = auto-detect.
 	ViewerTerminal         string `yaml:"viewer_terminal"`          // Terminal for showing yesmem-agents session. Falls back to terminal if empty.
 	DefaultBackend         string `yaml:"default_backend"`          // Default agent backend: "claude" or "opencode". Empty = "claude".
+	DefaultModel           string `yaml:"default_model"`            // Model applied to spawn_agent calls without one. Empty = backend/CLI default (unchanged behavior).
+	EnforceModel           bool   `yaml:"enforce_model"`            // Refuse spawn_agent models that differ from default_model unless model_override is set. Needs default_model.
 	MaxRuntime             string `yaml:"max_runtime"`              // Max runtime per agent (Go duration: "30m", "1h"). Empty = 48h default (getAgentMaxRuntime).
 	MaxTurns               int    `yaml:"max_turns"`                // Max relay turns per agent. 0 = 30 default.
 	MaxDepth               int    `yaml:"max_depth"`                // Max spawn depth (agent→sub-agent). 0 = 3 default.
@@ -106,8 +118,13 @@ type RuleGuardConfig struct {
 type DoneVerifyConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	Model   string `yaml:"model"`
-	Budget  string `yaml:"budget"`
-	MaxWait string `yaml:"max_wait"`
+	// Budget is the default run budget of one verification.
+	Budget string `yaml:"budget"`
+	// MaxBudget is the ceiling a project's own `budget:` declaration may reach.
+	// The project file is repository-controlled, so the machine decides how much
+	// time a repository may ask for.
+	MaxBudget string `yaml:"max_budget"`
+	MaxWait   string `yaml:"max_wait"`
 }
 
 // UnmarshalYAML keeps a hand-edited rule_guard section loadable. Before the key
@@ -197,7 +214,7 @@ type ProxyConfig struct {
 	PromptClarifyFirst        bool                     `yaml:"prompt_clarify_first"`       // [deprecated] use claude_prompt.prompt_clarify_first
 	PromptCodeToolsFirst      bool                     `yaml:"prompt_code_tools_first"`    // [deprecated] use claude_prompt.prompt_code_tools_first
 	PromptWikiFirst           bool                     `yaml:"prompt_wiki_first"`          // [deprecated] use claude_prompt.prompt_wiki_first
-	PromptPatternSuggest      bool                     `yaml:"prompt_pattern_suggest"`     // [deprecated] use claude_prompt.prompt_pattern_suggest
+	PromptPatternSuggest      bool                     `yaml:"prompt_pattern_suggest"`     // [deprecated] use claude_prompt.prompt_pattern_suggest; gates turn-sequence recording only
 	EffortFloor               string                   `yaml:"effort_floor"`               // minimum effort level: "low", "medium", "high", "max" (default: "" = off)
 	SkillEvalInject           string                   `yaml:"skill_eval_inject"`          // "true" = verbose eval output, "silent" = internal eval only, "false" = disabled (default: "silent")
 	CacheKeepaliveEnabled     bool                     `yaml:"cache_keepalive_enabled"`
@@ -404,7 +421,11 @@ type PromptFlags struct {
 	ClarifyFirst       bool `yaml:"prompt_clarify_first"`
 	CodeToolsFirst     bool `yaml:"prompt_code_tools_first"`
 	WikiFirst          bool `yaml:"prompt_wiki_first"`
-	PatternSuggest     bool `yaml:"prompt_pattern_suggest"`
+	// PatternSuggest gates turn-sequence recording (proxy.go record_turn_sequence)
+	// and nothing else: shape recording is dialect-driven (the recorder reads every
+	// client dialect) and the pattern hint is decided by the client profile, so
+	// false here does not make the recorder blind and does not switch the hint off.
+	PatternSuggest bool `yaml:"prompt_pattern_suggest"`
 
 	// named records which keys this layer actually wrote. A prompt layer is an
 	// overlay, so a written false must be able to switch off a flag the parent
@@ -729,6 +750,7 @@ type LLMConfig struct {
 	ClaudeBinary          string  `yaml:"claude_binary"`            // optional path to claude binary
 	DailyBudgetExtractUSD float64 `yaml:"daily_budget_extract_usd"` // extraction (Haiku/Sonnet), 0 = unlimited
 	DailyBudgetQualityUSD float64 `yaml:"daily_budget_quality_usd"` // narratives/persona (Opus), 0 = unlimited
+	DailyBudgetChatUSD    float64 `yaml:"daily_budget_chat_usd"`    // user-facing completions (chat replies), 0 = unlimited
 	MaxBudgetPerCallUSD   float64 `yaml:"max_budget_per_call_usd"`  // per-call safety net (CLI: --max-budget-usd), 0 = no limit
 	OpenAIBaseURL         string  `yaml:"openai_base_url"`          // override for llm_complete RPC (e.g. proxy), empty = use api.openai_base_url
 	CompleteProvider      string  `yaml:"complete_provider"`        // override provider for llm_complete RPC (e.g. opencode), empty = use provider
@@ -794,6 +816,7 @@ func Default() *Config {
 			Provider:              "auto",
 			DailyBudgetExtractUSD: 20.0,
 			DailyBudgetQualityUSD: 10.0,
+		DailyBudgetChatUSD:    5.0,
 			MaxBudgetPerCallUSD:   1.0,
 		},
 		Pricing: DefaultPricing(),
@@ -935,6 +958,8 @@ func Default() *Config {
 		},
 		Agents: AgentsConfig{
 			DefaultBackend: "claude",
+			DefaultModel:   "",
+			EnforceModel:   false,
 			PermissionKick: true,
 		},
 		ForkedAgents: ForkedAgentsConfig{

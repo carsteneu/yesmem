@@ -22,7 +22,7 @@ func TestLos56i_CapWatcherCannotResurrectARetiredCap(t *testing.T) {
 
 	watcher := NewCapsDirWatcher()
 	// The ticker's body, as daemon.go runs it.
-	changed := watcher.ScanChanged(dir)
+	changed := watcher.ScanChanged(dir, false)
 	for _, cf := range changed {
 		h.handleSaveCap(CapFileToParams(cf))
 		watcher.RefreshMtime(cf.SourcePath)
@@ -37,7 +37,7 @@ func TestLos56i_CapWatcherCannotResurrectARetiredCap(t *testing.T) {
 
 	// Even after a retirement the file must not come back through this path.
 	los32bWriteDiskCapFile(t, dir, "wiki_export", 4, "echo retired again\n")
-	for _, cf := range watcher.ScanChanged(dir) {
+	for _, cf := range watcher.ScanChanged(dir, false) {
 		h.handleSaveCap(CapFileToParams(cf))
 		watcher.RefreshMtime(cf.SourcePath)
 	}

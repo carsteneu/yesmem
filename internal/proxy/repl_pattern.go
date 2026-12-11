@@ -70,6 +70,29 @@ var trivialCommands = map[string]bool{
 	"exit":     true,
 	"clear":    true,
 	"history":  true,
+	// Build, test and package runners. Their repetition is normal work, not a
+	// workflow a cap could wrap, and since the hint also fires for shapes no cap
+	// covers (the build-a-cap branch), leaving them in produced proposals to
+	// "build a cap" for `go build ./...` (cold review, 09.12.2026).
+	"go":       true,
+	"make":     true,
+	"cargo":    true,
+	"npm":      true,
+	"pnpm":     true,
+	"yarn":     true,
+	"bun":      true,
+	"uv":       true,
+	"pip":      true,
+	"pip3":     true,
+	"pytest":   true,
+	"jest":     true,
+	"vitest":   true,
+	"tsc":      true,
+	"eslint":   true,
+	"prettier": true,
+	"ruff":     true,
+	"webpack":  true,
+	"vite":     true,
 }
 
 // isTrivialShape reports whether a normalized shell command is too bare to be

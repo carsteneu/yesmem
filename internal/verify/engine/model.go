@@ -22,7 +22,9 @@ const (
 //
 // Defect is a form violation: the claim cannot be bound or executed as
 // written. Environment and Limit name a missing capability and an exhausted
-// budget. Unverifiable is the residual: the check ran and could not decide.
+// budget, ProfileMissing the one case where the verifier has no language for the
+// changed files at all. Unverifiable is the residual: the check ran and could
+// not decide.
 type Class string
 
 const (
@@ -31,6 +33,11 @@ const (
 	ClassEnvironment  Class = "environment"
 	ClassLimit        Class = "limit"
 	ClassUnverifiable Class = "unverifiable"
+	// ClassProfileMissing says the verifier has no language profile for the
+	// changed files. It is not the report's defect: the report is right about
+	// what changed, and the missing piece is the language's entry — which the
+	// agent can add without correcting a single line of the report.
+	ClassProfileMissing Class = "profile_missing"
 )
 
 // Claim is one verifiable assertion extracted from a report. The fields are
@@ -44,6 +51,7 @@ type Claim struct {
 	Branch      string        // branch_pushed
 	Merge       string        // merge: the reported value, branch or status token
 	Deploy      string        // deploy: the reported value
+	Push        string        // push: the reported value, a declined-push status token
 	Command     string        // tests_green, tests_exit, compute, lint
 	ClaimedExit int           // tests_exit; meaningful only when HasExit
 	HasExit     bool          // tests_green and tests_exit carry an exit code

@@ -262,7 +262,7 @@ func anyPlaceholder(values []string) bool {
 // placeholder field makes the whole claim name no value.
 func claimAssertsNothing(claim Claim) bool {
 	for _, value := range []string{
-		claim.Commit, claim.Branch, claim.Merge, claim.Deploy, claim.Command,
+		claim.Commit, claim.Branch, claim.Merge, claim.Deploy, claim.Push, claim.Command,
 		claim.Token, claim.Path, claim.SHA256, claim.Profile, claim.Plan,
 	} {
 		if looksLikePlaceholder(value) {

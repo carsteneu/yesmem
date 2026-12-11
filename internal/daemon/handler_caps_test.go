@@ -285,11 +285,10 @@ func TestHandleSaveCapability_EmbeddingTextIsCleanNotJSON(t *testing.T) {
 	}
 }
 
-
 // The parser refused sandbox=none for project-scoped caps, but save_cap — the
 // path the live caps actually arrive through (gcm_log_audit) — never checked.
 func TestHandleSaveCapability_ProjectScopeRejectsSandboxNone(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	resp := h.handleSaveCap(map[string]any{
 		"name":        "unsandboxed",
 		"description": "runs unsandboxed",
@@ -307,7 +306,7 @@ func TestHandleSaveCapability_ProjectScopeRejectsSandboxNone(t *testing.T) {
 // Pinning the old "an omitted scope is not covered" behaviour is what let
 // gcm_log_audit land as a project-bound cap with a sandbox=none script.
 func TestHandleSaveCap_ProjectBoundCapRejectsSandboxNoneWithoutExplicitScope(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	resp := h.handleSaveCap(map[string]any{
 		"name":        "unsandboxed_noscope",
 		"description": "runs unsandboxed",
@@ -322,12 +321,12 @@ func TestHandleSaveCap_ProjectBoundCapRejectsSandboxNoneWithoutExplicitScope(t *
 	}
 }
 
-// A cap with neither project nor scope stays project-agnostic, so the lock does
-// not reach it (TestSaveCap_PreservesScriptSandboxOnMetadataOnlyUpdate lives on
-// this path).
+// An explicitly project-independent cap carries sandbox=none: the lock holds
+// project-bound caps, and scope=user is the declared way out of it.
 func TestHandleSaveCap_ProjectAgnosticCapAllowsSandboxNone(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "unsandboxed_agnostic",
 		"description": "runs unsandboxed",
 		"scripts":     `[{"name":"x","kind":"handler","runtime":"bash","body":"echo hi","sandbox":"none"}]`,
@@ -341,7 +340,7 @@ func TestHandleSaveCap_ProjectAgnosticCapAllowsSandboxNone(t *testing.T) {
 // a script, so it stays allowed on a project-bound cap with an inherited
 // sandbox=none script — it logs a warning instead of refusing.
 func TestHandleSaveCap_MetadataOnlyUpdateOnInheritedSandboxNoneIsAllowed(t *testing.T) {
-	h, s := mustHandler(t)
+	h, s := mustLockedHandler(t)
 	seedCapMeta(t, s, CapMeta{
 		Name:        "inherited",
 		Description: "v1",
@@ -372,7 +371,7 @@ func TestHandleSaveCap_MetadataOnlyUpdateOnInheritedSandboxNoneIsAllowed(t *test
 // for a cap that already is project-bound — it is not the way out of that state
 // (nor, with the project binding added, the way into it).
 func TestHandleSaveCap_MetadataOnlySaveCannotMoveTheBindingOfAnUnsandboxedCap(t *testing.T) {
-	h, s := mustHandler(t)
+	h, s := mustLockedHandler(t)
 	seedCapMeta(t, s, CapMeta{
 		Name:        "bound",
 		Description: "v1",
@@ -395,7 +394,7 @@ func TestHandleSaveCap_MetadataOnlySaveCannotMoveTheBindingOfAnUnsandboxedCap(t 
 // scope=project is a declaration, and the CAP.md parser refuses sandbox=none for
 // it whatever the project string says. save_cap must not be looser than that.
 func TestHandleSaveCap_DeclaredProjectScopeWithoutProjectRejectsSandboxNone(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	resp := h.handleSaveCap(map[string]any{
 		"name":        "declared_project",
 		"description": "runs unsandboxed",
@@ -410,7 +409,7 @@ func TestHandleSaveCap_DeclaredProjectScopeWithoutProjectRejectsSandboxNone(t *t
 // scope=user is the sanctioned way out of project scope: a metadata-only save
 // that leaves project scope must keep working on an unsandboxed cap.
 func TestHandleSaveCap_MetadataOnlySaveLeavingProjectScopeIsAllowed(t *testing.T) {
-	h, s := mustHandler(t)
+	h, s := mustLockedHandler(t)
 	seedCapMeta(t, s, CapMeta{
 		Name:        "leaving",
 		Description: "v1",
@@ -434,7 +433,7 @@ func TestHandleSaveCap_MetadataOnlySaveLeavingProjectScopeIsAllowed(t *testing.T
 // The lock still runs on the set the save leaves behind: a scripts-edit on a
 // project-bound cap may not carry an inherited sandbox=none script along.
 func TestHandleSaveCap_ScriptsUpdateOnProjectBoundCapRejectsInheritedSandboxNone(t *testing.T) {
-	h, s := mustHandler(t)
+	h, s := mustLockedHandler(t)
 	seedCapMeta(t, s, CapMeta{
 		Name:        "inherited_edit",
 		Description: "v1",
@@ -496,7 +495,8 @@ func TestHandleSaveCapability_Success(t *testing.T) {
 
 func TestHandleSaveCapability_MissingName(t *testing.T) {
 	h, _ := mustHandler(t)
-	resp := h.handleSaveCap(map[string]any{"handler_bash": "echo hi"})
+	resp := h.handleSaveCap(map[string]any{
+		"scope": "user", "handler_bash": "echo hi"})
 	if resp.Error == "" {
 		t.Fatal("expected error for missing name")
 	}
@@ -505,16 +505,17 @@ func TestHandleSaveCapability_MissingName(t *testing.T) {
 func TestHandleSaveCapability_InvalidName(t *testing.T) {
 	h, _ := mustHandler(t)
 	invalid := []string{
-		"My Tool",         // spaces
-		"MyTool",          // uppercase
-		"tool-name",       // dash
-		"123tool",         // leading digit
-		"tool;drop",       // semicolon (injection-like)
+		"My Tool",                     // spaces
+		"MyTool",                      // uppercase
+		"tool-name",                   // dash
+		"123tool",                     // leading digit
+		"tool;drop",                   // semicolon (injection-like)
 		"a" + strings.Repeat("b", 64), // over 64 chars
 	}
 	for _, name := range invalid {
 		t.Run(name, func(t *testing.T) {
 			resp := h.handleSaveCap(map[string]any{
+				"scope":        "user",
 				"name":         name,
 				"handler_bash": "echo hi",
 			})
@@ -528,6 +529,7 @@ func TestHandleSaveCapability_InvalidName(t *testing.T) {
 func TestHandleSaveCapability_MissingHandler(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "broken",
 		"description": "No handler",
 	})
@@ -539,6 +541,7 @@ func TestHandleSaveCapability_MissingHandler(t *testing.T) {
 func TestHandleSaveCapability_WithREPLHandler(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "repl_tool",
 		"handler_repl": `async ({x}) => { return sh("echo " + x) }`,
 		"tested":       true,
@@ -576,6 +579,7 @@ func TestHandleSaveCapability_AutoSupersede(t *testing.T) {
 func TestHandleSaveCapability_CommaSeparatedTags(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "csv_tags_tool",
 		"description":  "CSV tags test",
 		"handler_bash": "echo hi",
@@ -606,6 +610,7 @@ func TestHandle_GetCapabilities_Dispatch(t *testing.T) {
 func TestHandle_SaveCapability_Dispatch(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
+		"scope":        "user",
 		"name":         "dispatch_test",
 		"description":  "Test",
 		"handler_bash": "echo dispatched",
@@ -1178,6 +1183,7 @@ func TestHandleGetActive_SkipsDeletedCapability(t *testing.T) {
 func TestHandleSaveCapability_StoresInternalForm(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "adapter_save",
 		"description":  "Tests adapter direction on save",
 		"handler_repl": `async ({q}) => { return store({action:'query', table:'t', where:q}); }`,
@@ -1280,11 +1286,10 @@ func TestHandleActivateCapability_ResolvesThreadIDFromCallerPID(t *testing.T) {
 		"_caller_pid": float64(12345),
 	})
 
-	if strings.Contains(resp.Error, "'thread_id' is required") {
-		t.Errorf("thread_id must be resolved via _caller_pid fallback, got error: %s", resp.Error)
+	if strings.Contains(resp.Error, "caller identity unknown") {
+		t.Errorf("thread_id must be resolved via _caller_pid source, got error: %s", resp.Error)
 	}
 }
-
 
 // ---------- auto_active ----------
 //
@@ -1298,6 +1303,7 @@ func TestHandleActivateCapability_ResolvesThreadIDFromCallerPID(t *testing.T) {
 func TestHandleSaveCapability_StoresAutoActiveFlag(t *testing.T) {
 	h, _ := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "auto_cap",
 		"description":  "Auto-active test cap",
 		"handler_bash": "echo hi",
@@ -1332,6 +1338,7 @@ func TestHandleSaveCapability_StoresAutoActiveFlag(t *testing.T) {
 func TestHandleGetActiveCapabilities_IncludesAutoActiveForUnactivatedThread(t *testing.T) {
 	h, _ := mustHandler(t)
 	if resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "auto_cap",
 		"description":  "Always on",
 		"handler_bash": "echo",
@@ -1340,6 +1347,7 @@ func TestHandleGetActiveCapabilities_IncludesAutoActiveForUnactivatedThread(t *t
 		t.Fatalf("save auto_cap: %s", resp.Error)
 	}
 	if resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "manual_cap",
 		"description":  "Opt-in",
 		"handler_bash": "echo",
@@ -1361,6 +1369,7 @@ func TestHandleGetActiveCapabilities_IncludesAutoActiveForUnactivatedThread(t *t
 func TestHandleGetActiveCapabilities_DeduplicatesAutoActivePlusExplicit(t *testing.T) {
 	h, _ := mustHandler(t)
 	if resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "auto_cap",
 		"description":  "Always on",
 		"handler_bash": "echo",
@@ -1386,6 +1395,7 @@ func TestHandleGetActiveCaps_ParentThreadPropagation(t *testing.T) {
 	h, _ := mustHandler(t)
 
 	if resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "parent_tool",
 		"description":  "Activated in parent session",
 		"handler_repl": "async () => 'parent'",
@@ -1423,12 +1433,14 @@ func TestHandleGetActiveCaps_ParentAndOwnCaps(t *testing.T) {
 	h, _ := mustHandler(t)
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "shared_tool", "description": "From parent", "handler_repl": "async () => 'shared'", "auto_active": false,
+		"scope": "user",
+		"name":  "shared_tool", "description": "From parent", "handler_repl": "async () => 'shared'", "auto_active": false,
 	}); resp.Error != "" {
 		t.Fatalf("save shared: %s", resp.Error)
 	}
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "own_tool", "description": "Subagent's own", "handler_repl": "async () => 'own'", "auto_active": false,
+		"scope": "user",
+		"name":  "own_tool", "description": "Subagent's own", "handler_repl": "async () => 'own'", "auto_active": false,
 	}); resp.Error != "" {
 		t.Fatalf("save own: %s", resp.Error)
 	}
@@ -1457,7 +1469,8 @@ func TestHandleGetActiveCaps_ParentSameAsThread(t *testing.T) {
 	h, _ := mustHandler(t)
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "main_tool", "description": "Main session", "handler_repl": "async () => 'main'", "auto_active": false,
+		"scope": "user",
+		"name":  "main_tool", "description": "Main session", "handler_repl": "async () => 'main'", "auto_active": false,
 	}); resp.Error != "" {
 		t.Fatalf("save: %s", resp.Error)
 	}
@@ -1477,7 +1490,8 @@ func TestHandleGetActiveCaps_ParentChildOverlapDedup(t *testing.T) {
 	h, _ := mustHandler(t)
 
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "overlap_tool", "description": "Activated in both", "handler_repl": "async () => 'overlap'", "auto_active": false,
+		"scope": "user",
+		"name":  "overlap_tool", "description": "Activated in both", "handler_repl": "async () => 'overlap'", "auto_active": false,
 	}); resp.Error != "" {
 		t.Fatalf("save: %s", resp.Error)
 	}
@@ -1502,6 +1516,7 @@ func TestHandleActivateCapability_BashOnlyOmitsAdapterJS(t *testing.T) {
 	h, _ := mustHandler(t)
 
 	if resp := h.handleSaveCap(map[string]any{
+		"scope":        "user",
 		"name":         "bash_tool",
 		"description":  "Bash only, no adapter needed",
 		"handler_bash": "echo hello",
@@ -1533,6 +1548,7 @@ func TestSaveCap_PreservesScriptsWhenOmitted(t *testing.T) {
 
 	// Create cap with two scripts
 	h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "merge_test",
 		"description": "V1",
 		"scripts":     `[{"name":"run","kind":"tool","runtime":"bash","body":"echo run","schema":"{}"},{"name":"setup","kind":"handler","runtime":"bash","body":"echo setup"}]`,
@@ -1540,6 +1556,7 @@ func TestSaveCap_PreservesScriptsWhenOmitted(t *testing.T) {
 
 	// Update only description, no scripts
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "merge_test",
 		"description": "V2 updated description",
 	})
@@ -1567,6 +1584,7 @@ func TestSaveCap_MergesScripts(t *testing.T) {
 
 	// Create cap with run + setup
 	h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "merge_test",
 		"description": "V1",
 		"scripts":     `[{"name":"run","kind":"tool","runtime":"bash","body":"echo v1","schema":"{}"},{"name":"setup","kind":"handler","runtime":"bash","body":"echo setup"}]`,
@@ -1574,6 +1592,7 @@ func TestSaveCap_MergesScripts(t *testing.T) {
 
 	// Update: modify run, add teardown, omit setup
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "merge_test",
 		"description": "V2",
 		"scripts":     `[{"name":"run","kind":"tool","runtime":"bash","body":"echo v2","schema":"{}"},{"name":"teardown","kind":"handler","runtime":"bash","body":"echo teardown"}]`,
@@ -1606,6 +1625,7 @@ func TestSaveCap_PreservesScriptSandboxOnMetadataOnlyUpdate(t *testing.T) {
 
 	// Create cap with run script having sandbox=none
 	h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "sandbox_test",
 		"description": "V1",
 		"scripts":     `[{"name":"run","kind":"tool","runtime":"bash","body":"echo hi","schema":"{}","sandbox":"none"}]`,
@@ -1613,6 +1633,7 @@ func TestSaveCap_PreservesScriptSandboxOnMetadataOnlyUpdate(t *testing.T) {
 
 	// Update only description
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "sandbox_test",
 		"description": "V2 updated",
 	})
@@ -1634,6 +1655,7 @@ func TestSaveCap_ExplicitEmptyScriptsClearsAll(t *testing.T) {
 
 	// Create cap with scripts
 	h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "clear_test",
 		"description": "V1",
 		"scripts":     `[{"name":"run","kind":"tool","runtime":"bash","body":"echo hi","schema":"{}"}]`,
@@ -1641,6 +1663,7 @@ func TestSaveCap_ExplicitEmptyScriptsClearsAll(t *testing.T) {
 
 	// Explicit empty scripts array
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "clear_test",
 		"description": "V2",
 		"scripts":     `[]`,

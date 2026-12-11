@@ -87,12 +87,15 @@ func TestLos56c_PromptFlagsOverlaySemanticsUnchanged(t *testing.T) {
 }
 
 // YM-302(1), second round (cold review MEDIUM-5): reading the resolved profile
-// instead of the deprecated flat field changes who records REPL shapes. The
+// instead of the deprecated flat field changes who records turn sequences. The
 // flat field only reaches the Claude profile (claudeLegacyFlags), while the
 // fresh template names prompt_pattern_suggest: false in shared_prompt. The
 // resolved default is therefore: Claude on, opencode/codex off. That is the
-// documented intent of the template, pinned here so a change has to be a
-// decision rather than a side effect.
+// documented intent of the template for the two consumers the flag still has —
+// record_turn_sequence and the REPL hint — so it stays pinned here. (Shape
+// recording was decoupled from this flag on 09.12.2026: it is dialect-driven, see
+// proxy.go's detectReplPatternSuggestion call, because gating it here left the
+// observation table dead for opencode.)
 func TestLos56c_PatternSuggestResolutionPerProfile(t *testing.T) {
 	p := Default().Proxy
 	if !p.EffectivePromptFlags(models.ProfileClaude).PatternSuggest {

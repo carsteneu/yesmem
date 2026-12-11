@@ -17,7 +17,7 @@ import (
 // and the project lock has to see that — it used to compare the literal string
 // "none" only, so the lock let the inherited none through.
 func TestLos35bProjectBoundSaveSeesInheritedNone(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	h.defaultSandboxProfile = ProfileNone
 	h.sandboxDefaultSet = true
 
@@ -45,7 +45,7 @@ func TestLos35bProjectBoundSaveSeesInheritedNone(t *testing.T) {
 // cap, and capfile.Parse refuses exactly that combination — so the export of
 // such a row could never be imported again.
 func TestLos35bExportOfProjectBoundNoneCapIsReimportable(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	project := t.TempDir()
 	los35bInsertCap(t, h, "los35b_proj_none", project, "echo hi", "none")
 
@@ -54,7 +54,7 @@ func TestLos35bExportOfProjectBoundNoneCapIsReimportable(t *testing.T) {
 		t.Fatalf("load cap: %v", err)
 	}
 	dir := t.TempDir()
-	if err := WriteCapToDisk(meta, project, dir, h.store, h.configuredDefaultSandbox()); err != nil {
+	if err := WriteCapToDisk(meta, project, dir, h.store, h.configuredDefaultSandbox(), true); err != nil {
 		t.Fatalf("write CAP.md: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "los35b_proj_none", "CAP.md"))
@@ -62,9 +62,12 @@ func TestLos35bExportOfProjectBoundNoneCapIsReimportable(t *testing.T) {
 		t.Fatalf("read CAP.md: %v", err)
 	}
 
-	cf, err := capfile.Parse(data)
+	cf, err := capfile.ParseWithOptions(data, capfile.Options{DefaultScope: "user", EnforceProjectSandbox: true})
 	if err != nil {
 		t.Fatalf("exported CAP.md is not parseable: %v", err)
+	}
+	if got := cf.Scripts[0].Sandbox; got != "standard" {
+		t.Errorf("exported sandbox = %q, want standard (the lock is on, the row's none is repaired)", got)
 	}
 	params := CapFileToParams(*cf)
 	params["project"] = project
@@ -192,7 +195,7 @@ func TestLos35bLoadLogReportsInheritedProfiles(t *testing.T) {
 // project-scoped cap whose script names no profile is unsandboxed too, so the
 // export has to repair that case as well — otherwise the file cannot come back.
 func TestLos35bExportOfInheritedNoneUnderConfiguredNoneIsReimportable(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	h.defaultSandboxProfile = ProfileNone
 	h.sandboxDefaultSet = true
 	project := t.TempDir()
@@ -203,14 +206,14 @@ func TestLos35bExportOfInheritedNoneUnderConfiguredNoneIsReimportable(t *testing
 		t.Fatalf("load cap: %v", err)
 	}
 	dir := t.TempDir()
-	if err := WriteCapToDisk(meta, project, dir, h.store, h.configuredDefaultSandbox()); err != nil {
+	if err := WriteCapToDisk(meta, project, dir, h.store, h.configuredDefaultSandbox(), true); err != nil {
 		t.Fatalf("write CAP.md: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "los35b_proj_inherit", "CAP.md"))
 	if err != nil {
 		t.Fatalf("read CAP.md: %v", err)
 	}
-	cf, err := capfile.Parse(data)
+	cf, err := capfile.ParseWithOptions(data, capfile.Options{DefaultScope: "user", EnforceProjectSandbox: true})
 	if err != nil {
 		t.Fatalf("exported CAP.md is not parseable: %v", err)
 	}

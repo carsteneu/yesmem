@@ -10,24 +10,37 @@ import (
 )
 
 type opencodeDBPart struct {
-	Type      string            `json:"type"`
-	Text      string            `json:"text,omitempty"`
-	Tool      string            `json:"tool,omitempty"`
-	CallID    string            `json:"callID,omitempty"`
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+	Tool string `json:"tool,omitempty"`
+	Name string `json:"name,omitempty"`
+	// ID and CallID carry the tool call identity of both part generations.
+	// models.Message has no call-ID field (pairing is by adjacency, as in
+	// v1), so they are parsed for provenance but currently unconsumed.
+	ID        string             `json:"id,omitempty"`
+	CallID    string             `json:"callID,omitempty"`
 	ToolState *opencodeToolState `json:"state,omitempty"`
 }
 
+type opencodeToolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
 type opencodeToolState struct {
-	Status string          `json:"status"`
-	Input  json.RawMessage `json:"input"`
-	Output string          `json:"output"`
+	Status   string                `json:"status"`
+	Input    json.RawMessage       `json:"input"`
+	Output   string                `json:"output"`
+	Content  []opencodeToolContent `json:"content"`
+	Metadata json.RawMessage       `json:"metadata"`
+	Error    json.RawMessage       `json:"error"`
 }
 
 type opencodeDBMessage struct {
-	ID        string        `json:"id"`
-	SessionID string        `json:"session_id"`
-	Role      string        `json:"role"`
-	CreatedMs int64         `json:"time_created"`
+	ID        string         `json:"id"`
+	SessionID string         `json:"session_id"`
+	Role      string         `json:"role"`
+	CreatedMs int64          `json:"time_created"`
 	Part      opencodeDBPart `json:"part"`
 }
 
@@ -72,12 +85,27 @@ func mapOpencodeMessages(dbMsgs []opencodeDBMessage) []models.Message {
 			})
 			seq++
 		case "tool":
+			toolName := dm.Part.Tool
+			if toolName == "" {
+				toolName = dm.Part.Name
+			}
 			if dm.Part.ToolState == nil {
+				// A stateless tool part (pending shape) still names the turn:
+				// emit the tool_use without a result row instead of dropping it.
+				out = append(out, models.Message{
+					SessionID:   dm.SessionID,
+					SourceAgent: models.SourceAgentOpencode,
+					Role:        "assistant",
+					MessageType: "tool_use",
+					ToolName:    toolName,
+					Timestamp:   time.UnixMilli(dm.CreatedMs),
+					Sequence:    seq,
+				})
+				seq++
 				continue
 			}
-			toolName := dm.Part.Tool
 			toolInput := formatToolInput(dm.Part.ToolState.Input)
-			toolOutput := dm.Part.ToolState.Output
+			toolOutput := toolOutputText(dm.Part.ToolState)
 
 			out = append(out, models.Message{
 				SessionID:   dm.SessionID,
@@ -126,6 +154,61 @@ func formatToolInput(input json.RawMessage) string {
 		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
 	}
 	return strings.Join(parts, " ")
+}
+
+// toolOutputText resolves a tool part's visible output across both part JSON
+// generations. The old shape carries state.output; the session_part shape
+// carries state.content text entries, and its state.error is a JSON object
+// ({"type":...,"message":...}) rather than a plain string.
+//
+// The joined content is capped at the same bound the mapper applies to the
+// stored tool_result preview (10240 bytes in mapOpencodeMessages): the content
+// originates from the local opencode database, so the bound is linear in the
+// session's own size — but a pathological foreign part must not be retained
+// verbatim without limit.
+func toolOutputText(st *opencodeToolState) string {
+	if st.Output != "" {
+		return st.Output
+	}
+	var texts []string
+	joined := 0
+	for _, c := range st.Content {
+		if c.Type == "text" && c.Text != "" {
+			texts = append(texts, c.Text)
+			joined += len(c.Text)
+			if joined >= 10240 {
+				break
+			}
+		}
+	}
+	if len(texts) > 0 {
+		out := strings.Join(texts, "")
+		if len(out) > 10240 {
+			out = out[:10240]
+		}
+		return out
+	}
+	if st.Status == "error" || len(st.Error) > 0 {
+		return toolErrorText(st.Error)
+	}
+	return ""
+}
+
+func toolErrorText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.Message != "" {
+		return obj.Message
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	return string(raw)
 }
 
 func buildOpencodeSession(dbSess opencodeDBSession, msgs []models.Message) *models.Session {

@@ -48,7 +48,7 @@ Unlike Anthropic's server-side compaction (lossy, irreversible), YesMem stubs pr
 | Block Type | Action | Example |
 |---|---|---|
 | `thinking` | Remove completely | — |
-| `tool_result` | Always stub | `[tool result, 4200 chars archived]` |
+| `tool_result` | Always stub | `[tool result archived → deep_search('Read internal/proxy/stubify.go')]` |
 | `tool_use` | Stub + annotation | `[→] Read main.go — found 15 switch cases` |
 | User text < 800 chars | Keep unchanged | Full text preserved |
 | User text (decision) | **Decay-protected** | `"nimm Ansatz B"` — decays 3-4× slower via high msgIntensity (0.95), but not exempt forever |
@@ -71,7 +71,7 @@ When Collapse does not trigger (cutoff ≤ 0), stubs age through 4 stages:
 | 2 (old) | Minimal | Tool + path only | 50-80 chars |
 | 3 (compacted) | Archive block | Content in archive block | — |
 
-Stage boundaries are **adaptive** based on token pressure (`totalTokens / threshold`). Decisions and pivot moments never decay.
+Stage boundaries are **adaptive** based on token pressure (`totalTokens / threshold`). Decisions and pivot moments decay 3-4× slower (boost from `msgIntensity` 0.95, plus 30 requests for paths pinned by an active plan), but they do decay.
 
 ### Eager Tool-Result Stubbing (Default: Off)
 
@@ -108,7 +108,7 @@ After collapse, the proxy can selectively re-expand stubs relevant to the curren
 
 ### Narrative Block
 
-A living, auto-updated summary (~2K tokens) injected as a system block:
+A living, auto-updated summary (~2K tokens) rendered into the cached briefing turn pair (never a system block — see the pipeline note above).
 - Tracks: goal, phases (new phase every 20 requests), decisions, pivot moments, archived topics
 - Old narrative message pairs actively stripped (`StripOldNarratives`)
 - `deep_search('...')` hints for archived topics
@@ -184,12 +184,13 @@ proxy:
   token_threshold: 250000
   token_minimum_threshold: 100000
   token_thresholds:                   # per-model overrides (substring match)
-    opus: 500000                      # 1M context models get higher threshold
-    sonnet: 250000
-    haiku: 150000
-    gpt-5.2: 250000
-  # Code defaults (config.go): opus 180000, sonnet 180000, haiku 130000,
-  # gpt-5 180000, codex 180000, deepseek 600000, glm-5.2 500000
+    opus: 180000
+    sonnet: 180000
+    haiku: 130000
+    gpt-5: 180000
+    codex: 180000
+    deepseek: 600000
+    glm-5.2: 500000
   keep_recent: 10
   sawtooth_enabled: true
   cache_ttl: "ephemeral"              # default: 5min TTL (cheaper than 1h; auto-detected overrides this)
@@ -198,7 +199,7 @@ proxy:
   effort_floor: ""                     # minimum effort value for API requests (string field; proxy raises effort if request is below floor)
 ```
 
-Runtime override per model via MCP: `set_config(key="token_threshold", value="opus=500000")`. The proxy reads those overrides from **`runtime.db`** under `config_override:token_threshold[:<model>|:<threadID>]`, so they take effect immediately without a restart.
+Runtime override per model via MCP: `set_config(key="token_threshold:opus", value="500000")`. The proxy reads per-model overrides from **`runtime.db`** under `config_override:token_threshold:<model>` and per-session overrides under `session_override:token_threshold:<threadID>`, so both take effect immediately without a restart.
 
 ### OpenAI Parity Pipeline (Codex & OpenCode Support)
 
@@ -228,7 +229,9 @@ Codex/Opencode → POST /v1/responses → yesmem proxy
 The parity pipeline runs the same injection sequence as the main proxy pipeline, but with profile-aware gating (§19):
 - `InjectAntDirectives` → discipline blocks (verification, collaboration)
 - `InjectOutputDiscipline` — uses `InjectDeepSeekOutputDiscipline` for DeepSeek models (relaxed brevity, retains structural guidance)
-- `InjectCodingDiscipline` / `InjectBeweislast` / `InjectScopeDiscipline`
+- `InjectCodingDiscipline` / `InjectBeweislast`
+- `InjectFable` → high-stakes overlay (baseline-before-change, rollback naming, readback-check)
+- `InjectScopeDiscipline`
 - `InjectClarifyFirst` / `InjectCodeToolsFirst` / `InjectWikiFirst`
 - `InjectTimestamps` → wall-clock timestamps and message sequence numbers (same as §12c)
 - Claude-specific injectors (`InjectClaudeToolPrefs`, `InjectDelegationContract`) are never invoked on this path. They are not filtered out by a profile check while running — the parity pipeline simply does not call them
@@ -245,6 +248,35 @@ The parity pipeline runs the same injection sequence as the main proxy pipeline,
 - `source_agent` is detected from working directory patterns and request metadata
 - `YESMEM_SOURCE_AGENT=opencode` is injected by the plugin into shell environments (§10b)
 - Session IDs are prefixed by source: `opencode:...` for opencode, `codex:...` for Codex, bare UUID for Claude
+
+### Gemini Interactions Adapter
+
+opencode's `google` provider speaks Google's **Interactions API** (`POST /v1beta/interactions`), not `generateContent`. Without an adapter those requests hit the raw passthrough: no system prompt replacement, no briefing, and the Gemini URI is forwarded to the Anthropic target.
+
+**Request flow:**
+```
+opencode (google) → POST /v1beta/interactions → yesmem proxy
+  → translate to the Anthropic internal shape (system blocks, content blocks, tool_use/tool_result)
+    → replace system prompt with SYSTEM.md (opencode profile), run the parity pipeline
+    → translate back to the Interactions wire
+  → forward to generativelanguage.googleapis.com (or provider_targets["google"])
+    → response stream passes through unchanged
+  → opencode
+```
+
+**Translation layer** (`internal/proxy/gemini_translate.go`, `gemini_reverse.go`):
+- `system_instruction` (string, and the `{"parts":[…]}` object form) ↔ `system[]` text blocks. Several injected blocks are joined into one string on the way out — the API accepts a single instruction per interaction. When the adapter produced no system text, a client value is left untouched instead of deleted
+- `input` steps ↔ `messages[]`: `user_input`/`model_output` become turns, `function_call` becomes a `tool_use` block (id and name preserved), `function_result` becomes a `tool_result` (the function name rides along as `_gemini_name`, because the wire returns it by name and call_id). A call without an id gets a synthesized one and a result without a `call_id` inherits the id of the most recent call with the same name — an unpaired result would otherwise be dropped as an orphan, taking the tool output with it. `is_error` and non-text result content (images) survive
+- `tools[type=function]` ↔ `tools[].input_schema`. Non-function tools (`google_search`, `code_execution`, …) have no internal equivalent and are re-emitted from the client's body
+- `generation_config` is carried through: the client's fields (`thinking_level`, …) stay, the pipeline's `max_tokens`/`temperature`/`top_p` override theirs
+- Anything the adapter does not model — thought steps with their signatures, server-side tool steps, unknown content parts — travels as `_gemini_step` / `_gemini_content` blocks and is re-emitted verbatim, so nothing is dropped silently
+- A body the adapter cannot parse (agent calls, continuations) is forwarded unchanged with a log line instead of failing
+
+**Target resolution:** `provider_targets["google"]` (or a model prefix such as `gemini`), else `https://generativelanguage.googleapis.com`. Auto-discovered targets are deliberately not consulted — they come from the opencode config, which points google at the proxy itself. A configured target that names the proxy's own listener is refused the same way (one `[routing]` warning); otherwise every request would re-enter the pipeline until the sockets run out.
+
+**Limits:** `:generateContent` / `:streamGenerateContent` stay on the passthrough (one `[routing]` warning per path). Only the Interactions wire is modeled.
+
+**Verification:** unit tests cover both translators, the round-trip invariant and the usage mapping; `scripts/gemini-capture.py` is a wire-accurate mock for the end-to-end run (`make build`, provider `google` baseURL → proxy, `provider_targets["google"]` → mock). The real-API run (opencode → proxy → Gemini → tool result → proxy → Gemini) completes with the injected 72 KB system prompt and reports Gemini's implicit cache hits on it (`cache: 20563 hit … 90.1%`).
 
 ---
 
@@ -299,12 +331,12 @@ YesMem supports multiple LLM agent frontends — Claude Code, opencode, and Code
 
 **PromptProfile Type** (`internal/models/prompt_profile.go`):
 
-Three profiles are defined:
+Four profiles are defined (`generic` is the neutral baseline every other profile inherits from):
 | Profile | Agent Frontend | Detection |
 |---------|---------------|-----------|
 | `claude` | Claude Code | Default; `source_agent=claude` |
-| `opencode` | opencode | Detected from path patterns (`opencode` in working directory) |
-| `codex` | OpenAI Codex CLI | Detected from path patterns; receives OpenAI parity pipeline |
+| `opencode` | opencode | `opencode:` thread prefix (client marker) |
+| `codex` | OpenAI Codex CLI | `codex` marker in the User-Agent; receives the OpenAI parity pipeline |
 
 **PromptFlags** (`internal/config/config.go`):
 
@@ -332,9 +364,9 @@ model_features:          # Per-model injection gating
   claude-haiku-4-5: { prompt_ungate: false, prompt_coding_discipline: false, ... }
 ```
 
-**EffectivePromptFlags(profile) — Three-Layer Merge:**
+**EffectivePromptFlags(profile) — Four-Layer Merge:**
 
-The proxy resolves the effective prompt flags for each request by merging three layers (last wins):
+The proxy resolves the effective prompt flags for each request by merging four layers (last wins):
 
 1. **Hard defaults** — agent-neutral flags enabled by default in `Default()`
 2. **`shared_prompt`** — base layer for all profiles

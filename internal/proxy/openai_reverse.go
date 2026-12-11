@@ -153,7 +153,9 @@ func translateAnthropicUserMsg(m map[string]any) []any {
 		case "tool_result":
 			toolUseID, _ := bm["tool_use_id"].(string)
 			resultContent := extractToolResultContent(bm["content"])
-			log.Printf("OPENAI-REV: tool_result id=%s content_len=%d", journalToken(toolUseID), len(resultContent))
+			if debugDumpsEnabled() {
+				log.Printf("OPENAI-REV: tool_result id=%s content_len=%d", journalToken(toolUseID), len(resultContent))
+			}
 			toolResults = append(toolResults, map[string]any{
 				"role":         "tool",
 				"tool_call_id": toolUseID,

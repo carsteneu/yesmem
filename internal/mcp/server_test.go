@@ -441,6 +441,8 @@ func TestResolveClientSessionID_LegacyTakesPrecedence(t *testing.T) {
 }
 
 func TestResolveClientSessionID_OpenCodeUnaffected(t *testing.T) {
+	// This pins the environment fallback, so the parent must not decide.
+	withParentHost(t, "")
 	t.Setenv("YESMEM_SOURCE_AGENT", "opencode")
 	t.Setenv("YESMEM_SESSION_ID", "oc-sid-4")
 	t.Setenv("CODEX_THREAD_ID", "")
@@ -472,6 +474,7 @@ func TestResolveClientSessionID_OpenCodeAutoDetect(t *testing.T) {
 }
 
 func TestResolveClientSessionID_CodexUnaffected(t *testing.T) {
+	withParentHost(t, "")
 	t.Setenv("YESMEM_SOURCE_AGENT", "codex")
 	t.Setenv("YESMEM_SESSION_ID", "")
 	t.Setenv("CODEX_THREAD_ID", "cx-sid-5")

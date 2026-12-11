@@ -70,6 +70,58 @@ func TestResolveSpawnModelNilMapPassthrough(t *testing.T) {
 	}
 }
 
+func TestModelsMatchBareEqualsQualified(t *testing.T) {
+	providerMap := map[string]string{"fast-coder-max": "gateway"}
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"fast-coder-max", "gateway/fast-coder-max", true},
+		{"gateway/fast-coder-max", "fast-coder-max", true},
+		{"gateway/fast-coder-max", "gateway/fast-coder-max", true},
+		{"fast-coder-max", "fast-coder-max", true},
+		{"fast-coder-max", "gateway/fast-coder", false},
+		{"gateway/fast-coder-max", "deepseek-v4-pro", false},
+		{"", "gateway/fast-coder-max", false},
+		{"gateway/fast-coder-max", "", false},
+	}
+	for _, c := range cases {
+		if got := modelsMatch(c.a, c.b, providerMap); got != c.want {
+			t.Fatalf("modelsMatch(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+func TestModelsMatchUnknownBarePassthrough(t *testing.T) {
+	// Unknown bare names pass through resolveSpawnModel unchanged, so
+	// matching falls back to a plain string comparison.
+	if !modelsMatch("totally-unknown", "totally-unknown", nil) {
+		t.Fatal("identical unknown bare names must match")
+	}
+	if modelsMatch("totally-unknown", "other-unknown", nil) {
+		t.Fatal("different unknown bare names must not match")
+	}
+	// Bare and provider-qualified spellings of the same model match when the
+	// provider map resolves the bare name to that provider.
+	//
+	// Fail-closed remainder: a bare name the map does NOT know matches only
+	// its identical spelling (security review F2) — a caller-supplied
+	// qualified spelling with the same modelID but an arbitrary provider
+	// must not satisfy an enforced bare default.
+	if !modelsMatch("fast-coder-max", "gateway/fast-coder-max", nil) {
+		t.Log("note: unresolved bare vs qualified is fail-closed (no match) — see TestModelsMatchFailsClosedOnCrossProvider")
+	}
+	// A bare caller name that resolves to a different provider than the
+	// enforced qualified default must not match (fail-closed).
+	if modelsMatch("fast-coder-max", "gateway/fast-coder-max", map[string]string{"fast-coder-max": "zai"}) {
+		t.Fatal("bare name resolving to zai must not match enforced gateway/ default")
+	}
+	// Two qualified spellings with different providers never match on modelID.
+	if modelsMatch("gateway/fast-coder-max", "zai/fast-coder-max", nil) {
+		t.Fatal("different providers must not match on modelID alone")
+	}
+}
+
 func TestResolveSpawnModelCodingVariantIncludedWhenOnlyProvider(t *testing.T) {
 	// Real-world case: zai-coding-plan is the only provider that carries glm-5.2.
 	// The map should contain it (no coding-filter upstream), and bare glm-5.2

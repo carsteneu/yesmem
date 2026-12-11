@@ -112,6 +112,9 @@ func CheckCoverageDelta(claim engine.Claim, ctx *engine.Ctx) engine.Verdict {
 		return *verdict
 	}
 	if len(scope.groups) == 0 {
+		if uncovered := scope.uncoveredVerdict("measure"); uncovered != nil {
+			return *uncovered
+		}
 		return engine.Unverifiable(
 			"no changed production line in scope; there is nothing to measure" + scope.note()).
 			WithClass(engine.ClassDefect)

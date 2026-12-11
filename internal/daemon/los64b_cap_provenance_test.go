@@ -231,6 +231,7 @@ func TestLos64bForwardDeliveryKeepsTheFileBytes(t *testing.T) {
 
 	// A metadata save: the body stays, the counter moves.
 	if resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "sturdy",
 		"description": "disk cap, edited",
 		"tags":        "a,b",

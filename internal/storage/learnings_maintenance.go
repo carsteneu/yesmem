@@ -1013,6 +1013,9 @@ func (s *Store) BackfillProjects() (int64, error) {
 // the learnings UPDATE and the FTS sync manually, then recreate the trigger — all
 // inside a single transaction so the schema change is invisible to other connections.
 func (s *Store) UpdateLearningContent(id int64, newContent string) error {
+	// Evolution, dedup and fork-evaluate rewrite content here; without the
+	// annotation an evolve run would drop the opencode spelling again.
+	newContent = textutil.AnnotateToolParamNames(newContent)
 	// Only proceed if the learning is active.
 	var count int
 	if err := s.readerDB().QueryRow(
@@ -1044,7 +1047,7 @@ func (s *Store) UpdateLearningContent(id int64, newContent string) error {
 	// Update the base table.
 	if _, err = tx.Exec(
 		`UPDATE learnings
-			 SET content = ?, content_hash = ?, embedding_text = '', embedding_status = 'pending', embedding_content_hash = ?, embedded_at = NULL
+			 SET content = ?, content_hash = ?, embedding_text = '', embedding_status = 'pending', embedding_content_hash = ?, embedded_at = NULL, embedding_vector = NULL
 			 WHERE id = ? AND superseded_by IS NULL`,
 		newContent, textutil.ContentHash(newContent), embeddingContentHash, id); err != nil {
 		return err

@@ -50,6 +50,8 @@ func main() {
 		fmt.Printf("yesmem %s\n", version)
 	case "mcp":
 		runMCP()
+	case "caps-mcp":
+		runCapsMCP()
 	case "micro-reminder":
 		runMicroReminder()
 	case "idle-tick":
@@ -251,6 +253,27 @@ func runMCP() {
 	}
 }
 
+func runCapsMCP() {
+	// Captured before anything that can block, for the same reason as in runMCP:
+	// a dead client must be noticed, and a subreaper's pid never changes.
+	originPpid := os.Getppid()
+
+	// Same recursion guard as the yesmem server: a caps server spawned by the
+	// daemon must not reconnect to the daemon that is waiting for its child.
+	if os.Getenv("YESMEM_DAEMON_CHILD") == "1" &&
+		os.Getenv("YESMEM_ALLOW_CHILD_MCP") != "1" {
+		os.Exit(0)
+	}
+
+	srv, err := yesmcp.NewCapsServer(yesmemDataDir())
+	if err != nil {
+		log.Fatalf("caps mcp server: %v", err)
+	}
+	if err := srv.ServeStdio(originPpid); err != nil {
+		log.Fatalf("caps mcp server: %v", err)
+	}
+}
+
 func runDaemon() {
 	runtime.GOMAXPROCS(4)
 
@@ -341,6 +364,7 @@ func printUsage() {
 	fmt.Println("Commands:")
 	fmt.Println("  daemon          Run background indexer with file watching")
 	fmt.Println("  mcp             Start MCP server (stdio)")
+	fmt.Println("  caps-mcp        Start the caps MCP server (stdio) — every cap tool script as its own tool")
 	fmt.Println("  briefing        Generate session briefing for hooks")
 	fmt.Println("  micro-reminder  Output micro-reminder for UserPromptSubmit hook")
 	fmt.Println("  idle-tick       Dynamic yesmem-usage reminder via daemon (replaces micro-reminder)")

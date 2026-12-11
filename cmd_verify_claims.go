@@ -47,6 +47,9 @@ type verifyClaimsFlags struct {
 	// the sandbox and writes .yesmem/verify.yaml only if that run passed. It
 	// needs no report and no daemon.
 	init bool
+	// prove is the proof-only mode: it runs the command the project's existing
+	// profile names once, in the sandbox, and writes nothing.
+	prove bool
 }
 
 // verifyClaimsAnswer is the daemon's answer, as far as the CLI reads it.
@@ -82,6 +85,13 @@ func runVerifyClaims(args []string) {
 			os.Exit(2)
 		}
 		os.Exit(runVerifyInit(flags.repo, os.Stdout, os.Stderr))
+	}
+	if flags.prove {
+		if err := verifyInitConflict(flags); err != nil {
+			fmt.Fprintf(os.Stderr, "verify-claims: %v\n", err)
+			os.Exit(2)
+		}
+		os.Exit(runVerifyProve(flags.repo, os.Stdout, os.Stderr))
 	}
 
 	params, err := flags.params(os.Stdin)
@@ -141,18 +151,20 @@ func parseVerifyClaimsFlags(args []string, stderr io.Writer) (*verifyClaimsFlags
 	fs.StringVar(&flags.base, "base", "", "base revision a Files-in-scope claim is compared from (default: merge-base); refused with --profile yesloop-done, which derives it")
 	fs.StringVar(&flags.head, "head", "", "revision the checkout must stand on; the operation always judges HEAD")
 	fs.StringVar(&flags.profile, "profile", "", "claim classes the report must contain, e.g. yesloop-done")
-	fs.StringVar(&flags.policy, "policy", "", "class policy: yesloop-done tolerates an unprovable deploy, empty blocks every unverifiable claim")
-	fs.StringVar(&flags.budget, "budget", "", "run budget as a Go duration, e.g. 5m (default: the daemon's 5m)")
+	fs.StringVar(&flags.policy, "policy", "", "class policy: yesloop-done tolerates an unprovable deploy, a declined push and a merge status token; empty blocks every unverifiable claim")
+	fs.StringVar(&flags.budget, "budget", "", "run budget as a Go duration, e.g. 30m (default: the project's declaration, else done_verify.budget, capped at done_verify.max_budget)")
 	fs.StringVar(&flags.reportSession, "report-session", "", "session the report belongs to; a cited subagent must descend from it (ignored when a section is given: its agent owns it)")
 	fs.StringVar(&flags.planThread, "plan-thread", "", "thread whose plan a [PLAN:] claim is checked against (ignored when a section is given: its agent owns it)")
 	fs.BoolVar(&flags.strict, "strict", false, "reserve exit 0 for a report whose every claim was proven")
 	fs.BoolVar(&flags.asJSON, "json", false, "print the daemon's answer as JSON")
 	fs.BoolVar(&flags.init, "init", false, "detect the project's stack, prove its test command in the sandbox, and write .yesmem/verify.yaml only if that run passed")
+	fs.BoolVar(&flags.prove, "prove", false, "run the test command .yesmem/verify.yaml names once in the sandbox and write nothing; exit 0 only on a green sandboxed run")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: yesmem verify-claims [flags]")
 		fmt.Fprintln(stderr, "  Judges a report against the repository: exit 0 accepted, 1 blocked, 2 usage or transport.")
 		fmt.Fprintln(stderr, "  The report comes from --report <file|-> or from a scratchpad section (--project and --section).")
 		fmt.Fprintln(stderr, "  --init writes the project profile instead: exit 0 written, 1 nothing written (unrecognised stack or failed proof), 2 usage or transport.")
+		fmt.Fprintln(stderr, "  --prove only proves the command an existing profile names: exit 0 green, 1 not green, 2 usage or transport.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -238,7 +250,15 @@ func readReportFile(path string, stdin io.Reader) (string, error) {
 // ceilings: a shorter deadline would report a timeout while the verifier is still
 // working and keep the slot taken. A caller that knows its budget passes it.
 func (f *verifyClaimsFlags) clientDeadline() (time.Duration, error) {
-	budget := 2 * verify.DefaultBudget
+	// A caller that names its budget knows both halves: its run plus the longest wait
+	// for the single slot it can assume. Without --budget the CLI knows neither — the
+	// project may declare up to the ceiling — so it takes the largest pair instead of
+	// guessing small and reporting a timeout while the verifier still works.
+	//
+	// The wait is an assumption, not a fact: this process reads no config, so a machine
+	// with a done_verify.max_wait above verify.MaxWaitGuess gives the daemon more time
+	// than the client waits. That coupling is documented rather than guessed away.
+	budget := verify.MaxBudget
 	if f.budget != "" {
 		parsed, err := time.ParseDuration(f.budget)
 		if err != nil {
@@ -249,7 +269,10 @@ func (f *verifyClaimsFlags) clientDeadline() (time.Duration, error) {
 		}
 		budget = parsed
 	}
-	return budget + time.Minute, nil
+	if budget > verify.MaxBudget {
+		budget = verify.MaxBudget
+	}
+	return budget + verify.MaxWaitGuess + time.Minute, nil
 }
 
 // verifyClaimsHeadCheck refuses to judge a tree the human did not name.
@@ -325,7 +348,11 @@ func runVerifyInit(repo string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "verify-claims --init: cannot create %s: %v\n", tmpDir, err)
 		return 2
 	}
-	result, err := verify.InitProfile(verify.InitOptions{Repo: repo, TmpDir: tmpDir})
+	result, err := verify.InitProfile(verify.InitOptions{
+		Repo:    repo,
+		TmpDir:  tmpDir,
+		DataDir: yesmemDataDir(),
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "verify-claims --init: %v\n", err)
 		if errors.Is(err, verify.ErrProfileExists) {
@@ -337,16 +364,48 @@ func runVerifyInit(repo string, stdout, stderr io.Writer) int {
 	return reportVerifyInit(result, stdout, stderr)
 }
 
-// verifyInitConflict rejects the report flags in the init mode. Ignoring them
-// silently would hand back human text where JSON was asked for, and judge
+// runVerifyProve is the --prove mode: it runs the command the project's own
+// profile names, once, and reports whether that run judged the command. It
+// writes nothing, and it talks to no daemon.
+//
+// The budget is the project's declaration capped at the verifier's own ceiling: this
+// process reads no config, so the operator's done_verify.max_budget cannot reach it.
+// A machine that wants a tighter cap for an interactive proof sets it below
+// verify.MaxBudget, not here.
+//
+// Exit 0 green, 1 not green (a red run, or a run that could not happen), 2 usage
+// or an I/O failure.
+func runVerifyProve(repo string, stdout, stderr io.Writer) int {
+	tmpDir := filepath.Join(yesmemDataDir(), "tmp", "init")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		fmt.Fprintf(stderr, "verify-claims --prove: cannot create %s: %v\n", tmpDir, err)
+		return 2
+	}
+	result, err := verify.ProveProfile(verify.ProveOptions{
+		Repo:    repo,
+		TmpDir:  tmpDir,
+		DataDir: yesmemDataDir(),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "verify-claims --prove: %v\n", err)
+		return 2
+	}
+	return reportVerifyProve(result, stdout, stderr)
+}
+
+// verifyInitConflict rejects the report flags in the profile modes. Ignoring
+// them silently would hand back human text where JSON was asked for, and judge
 // nothing where a report was passed.
 func verifyInitConflict(flags *verifyClaimsFlags) error {
+	if flags.init && flags.prove {
+		return errors.New("--init writes the profile and --prove only proves one that exists; pass one of them")
+	}
 	if flags.reportFile != "" || flags.section != "" || flags.project != "" ||
 		flags.profile != "" || flags.policy != "" || flags.budget != "" ||
 		flags.base != "" || flags.head != "" ||
 		flags.reportSession != "" || flags.planThread != "" ||
 		flags.strict || flags.asJSON {
-		return errors.New("--init writes the project profile; it takes no report, policy, profile, budget or revision flag")
+		return errors.New("--init and --prove work on the profile; they take no report, policy, profile, budget or revision flag")
 	}
 	return nil
 }
@@ -362,17 +421,7 @@ func reportVerifyInit(result verify.InitResult, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "note: %s\n", note)
 	}
 	if result.Proven != nil {
-		switch {
-		case result.Proven.Reason != "":
-			fmt.Fprintf(stdout, "proof: not run: %s\n", result.Proven.Reason)
-		case result.Proven.Exit != 0:
-			fmt.Fprintf(stdout, "proof failed: %s -> exit %d (%s)\n",
-				result.Proven.Command, result.Proven.Exit, sandboxState(result.Proven.Sandboxed))
-			fmt.Fprint(stdout, proofTail(result.Proven.Output))
-		default:
-			fmt.Fprintf(stdout, "proven: %s -> exit 0 (%s)\n",
-				result.Proven.Command, sandboxState(result.Proven.Sandboxed))
-		}
+		reportProof(result.Proven, stdout)
 	}
 	if result.Written == "" {
 		if len(result.Detected) == 0 {
@@ -384,6 +433,54 @@ func reportVerifyInit(result verify.InitResult, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "written: %s\n", result.Written)
 	return 0
+}
+
+// reportVerifyProve narrates one --prove run. It never speaks of writing,
+// because this mode has nothing to write: the profile is the project's word.
+func reportVerifyProve(result verify.InitResult, stdout, stderr io.Writer) int {
+	for _, detection := range result.Detected {
+		fmt.Fprintf(stdout, "profile: %s (%s)\n", detection.Name, detection.Manifest)
+	}
+	for _, note := range result.Notes {
+		fmt.Fprintf(stdout, "note: %s\n", note)
+	}
+	if result.Proven == nil {
+		fmt.Fprintln(stderr, "verify-claims --prove: nothing was proven")
+		return 1
+	}
+	reportProof(result.Proven, stdout)
+	if result.Proven.Class == verify.ClassEnvironment || result.Proven.Exit != 0 {
+		fmt.Fprintln(stderr, "verify-claims --prove: the profile's command is not proven; do not commit the profile")
+		return 1
+	}
+	fmt.Fprintln(stdout, "the profile's command is proven")
+	return 0
+}
+
+// reportProof narrates one proof run: what it ran, what came back, and — when
+// nothing judged the command — that the outcome is a gap in what the machine
+// could provide rather than a statement about the code.
+func reportProof(proof *verify.InitProof, stdout io.Writer) {
+	switch {
+	case proof.Reason != "":
+		fmt.Fprintf(stdout, "proof: not run: %s\n", proof.Reason)
+	case proof.Exit != 0:
+		fmt.Fprintf(stdout, "proof failed: %s -> exit %d (%s)\n",
+			proof.Command, proof.Exit, proofState(proof))
+		fmt.Fprint(stdout, proofTail(proof.Output))
+	default:
+		fmt.Fprintf(stdout, "proven: %s -> exit 0 (%s)\n", proof.Command, proofState(proof))
+	}
+}
+
+// proofState is how a proof line reports the confinement and, when the run
+// judged nothing, the class that says so.
+func proofState(proof *verify.InitProof) string {
+	state := sandboxState(proof.Sandboxed)
+	if proof.Class == verify.ClassEnvironment {
+		state += ", environment gap"
+	}
+	return state
 }
 
 // proofTail is the end of the proof run's output, where a failing suite says

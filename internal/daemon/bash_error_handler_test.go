@@ -232,6 +232,7 @@ func TestAutoCorrect_DoesNotPersistWhenSandboxUnavailable(t *testing.T) {
 	saveResp := h.Handle(Request{
 		Method: "save_cap",
 		Params: map[string]any{
+			"scope":        "user",
 			"name":         "broken_cap",
 			"description":  "intentionally failing cap for T0 regression",
 			"handler_bash": original,
@@ -312,7 +313,8 @@ func TestAutoCorrect_MinimalDiffPersistsDirectly(t *testing.T) {
 	}
 	scripts := `[{"name":"run","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(body) + `}]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "minimal_cap", "description": "minimal", "scripts": scripts,
+		"scope": "user",
+		"name":  "minimal_cap", "description": "minimal", "scripts": scripts,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
 	}
@@ -383,7 +385,8 @@ func TestAutoCorrect_SubstantialDiffCreatesProposalAndDoesNotChangeActiveCap(t *
 	}
 	scripts := `[{"name":"run","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(body) + `}]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "big_cap", "description": "big", "scripts": scripts,
+		"scope": "user",
+		"name":  "big_cap", "description": "big", "scripts": scripts,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
 	}

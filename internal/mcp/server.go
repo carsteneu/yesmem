@@ -123,9 +123,11 @@ func buildProxyParams(arguments map[string]any, withThreadID bool) map[string]an
 	}
 
 	sessionID, sourceAgent := resolveClientSessionID()
+	envDerived := false
 	if _, exists := params["_session_id"]; !exists && sessionID != "" {
 		params["_session_id"] = sessionID
 		params["_session_id_source"] = sessionIDSourceEnv
+		envDerived = true
 	}
 	if _, exists := params["_source_agent"]; !exists && sourceAgent != "" && sourceAgent != "claude" {
 		params["_source_agent"] = sourceAgent
@@ -145,8 +147,12 @@ func buildProxyParams(arguments map[string]any, withThreadID bool) map[string]an
 	}
 	if withThreadID {
 		if _, exists := params["thread_id"]; !exists {
-			if sessionID, ok := params["_session_id"].(string); ok && sessionID != "" {
-				params["thread_id"] = sessionID
+			// An id this layer read from the shared service's environment names the
+			// last created session. As _session_id it stays marked and the daemon can
+			// reject it; as thread_id it would be an unmarked, named identity that
+			// keying handlers write activation rows on (cold review 24.11.2026).
+			if sid, ok := params["_session_id"].(string); ok && sid != "" && !(envDerived && sourceAgent == "opencode") {
+				params["thread_id"] = sid
 			}
 		}
 	}
@@ -200,54 +206,97 @@ func currentClientModel() string {
 	return ""
 }
 
-// resolveClientSessionID detects the calling agent from environment and returns
-// a normalized session ID with the agent prefix. Also returns the source agent label.
+// resolveClientSessionID detects the calling agent and returns a normalized
+// session ID with the agent prefix, plus the source agent label.
 //
-// Detection order (first match wins):
-//  1. YESMEM_SOURCE_AGENT=opencode + YESMEM_SESSION_ID  → opencode:<id>, "opencode"
-//  2. YESMEM_SOURCE_AGENT=codex + CODEX_THREAD_ID       → codex:<id>,    "codex"
-//  3. CODEX_THREAD_ID (legacy, no source_agent marker)  → codex:<id>,    "codex"
-//  4. CLAUDE_SESSION_ID                                 → raw id,        "claude"  (unchanged)
+// The direct parent process decides which host's variable counts. Environment is
+// inherited: a claude started from an opencode shell carries
+// YESMEM_SOURCE_AGENT=opencode and YESMEM_SESSION_ID, and letting those win made
+// the claude session answer as an opencode one (measured 24.11.2026, Learning
+// #129775). So the parent is read first:
 //
-// If YESMEM_SOURCE_AGENT is set but the corresponding session ID is missing,
-// the function returns empty sessionID with the detected source agent.
+//	claude   → CLAUDE_SESSION_ID, else CLAUDE_CODE_SESSION_ID → raw id, "claude"
+//	opencode → YESMEM_SESSION_ID                              → opencode:<id>
+//	codex    → CODEX_THREAD_ID                                → codex:<id>
+//
+// Only when the parent cannot be attributed to a known host does the environment
+// chain decide (opencode/yesmem marker, then CODEX_THREAD_ID, then the Claude
+// vars, then OPENCODE=1). No id is invented in either branch: a missing variable
+// yields an empty session id with the host label.
+//
+// The parent read is Linux-only (parent_host_other.go). On macOS the environment
+// chain applies, so the inheritance problem this ordering fixes is still present
+// there; that is the platform limit, not an oversight.
 //
 // MCP tool descriptions are NOT modified — they remain Claude-specific for all clients.
 func resolveClientSessionID() (sessionID, sourceAgent string) {
-	sa := strings.TrimSpace(os.Getenv("YESMEM_SOURCE_AGENT"))
-	switch sa {
+	switch parentHostNameFn() {
+	case hostClaude:
+		if sid, ok := claudeClientSessionID(); ok {
+			return sid, hostClaude
+		}
+		return "", hostClaude
+	case hostOpencode:
+		if sid := envSessionValue("YESMEM_SESSION_ID"); sid != "" {
+			return "opencode:" + sid, hostOpencode
+		}
+		return "", hostOpencode
+	case hostCodex:
+		if tid := envSessionValue("CODEX_THREAD_ID"); tid != "" {
+			return "codex:" + tid, hostCodex
+		}
+		return "", hostCodex
+	}
+
+	// Parent not attributable: the environment chain, as before.
+	switch envSessionValue("YESMEM_SOURCE_AGENT") {
 	case "opencode":
-		if sid := strings.TrimSpace(os.Getenv("YESMEM_SESSION_ID")); sid != "" {
+		if sid := envSessionValue("YESMEM_SESSION_ID"); sid != "" {
 			return "opencode:" + sid, "opencode"
 		}
 		return "", "opencode"
 	case "codex":
-		if tid := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")); tid != "" {
+		if tid := envSessionValue("CODEX_THREAD_ID"); tid != "" {
 			return "codex:" + tid, "codex"
 		}
 		return "", "codex"
 	}
 
 	// Fallback: codex might use CODEX_THREAD_ID even without YESMEM_SOURCE_AGENT
-	if tid := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")); tid != "" {
+	if tid := envSessionValue("CODEX_THREAD_ID"); tid != "" {
 		return "codex:" + tid, "codex"
 	}
 	// Default: Claude path (unchanged — no prefix, no namespace)
-	if sid := strings.TrimSpace(os.Getenv("CLAUDE_SESSION_ID")); sid != "" {
-		return sid, "claude"
-	}
-	// Claude Code 2.1.132+ exports CLAUDE_CODE_SESSION_ID instead of CLAUDE_SESSION_ID.
-	if sid := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")); sid != "" {
+	if sid, ok := claudeClientSessionID(); ok {
 		return sid, "claude"
 	}
 
 	// Auto-detect: OPENCODE=1 is set by OpenCode on all worker processes.
 	// Check AFTER explicit Claude vars so they take precedence on shared hosts.
-	if strings.TrimSpace(os.Getenv("OPENCODE")) == "1" {
+	if envSessionValue("OPENCODE") == "1" {
 		return "", "opencode"
 	}
 
 	return "", "claude"
+}
+
+// claudeClientSessionID reads the Claude session id from the two variables the
+// CLI versions use. The second return value reports whether one was found.
+func claudeClientSessionID() (string, bool) {
+	if sid := envSessionValue("CLAUDE_SESSION_ID"); sid != "" {
+		return sid, true
+	}
+	// Claude Code 2.1.132+ exports CLAUDE_CODE_SESSION_ID instead of CLAUDE_SESSION_ID.
+	if sid := envSessionValue("CLAUDE_CODE_SESSION_ID"); sid != "" {
+		return sid, true
+	}
+	return "", false
+}
+
+// envSessionValue reads an environment value the way session detection wants it:
+// trimmed, with an empty string for unset.
+func envSessionValue(key string) string {
+	return strings.TrimSpace(os.Getenv(key))
 }
 
 // formatSearchResult converts verbose JSON search results into a compact,
@@ -1270,15 +1319,26 @@ func (s *Server) registerTools() {
 			mcplib.WithDescription("Save an executable capability (tool definition) that persists across sessions. Use to create reusable tools from working REPL snippets, bash commands, or multi-step workflows. Auto-supersedes existing caps with the same name. Scripts array supports tool (REPL) and handler (bash/JS) kinds."+contentLangDirective),
 			mcplib.WithString("name", mcplib.Required(), mcplib.Description("Capability name (e.g. 'reddit_fetch')")),
 			mcplib.WithString("description", mcplib.Description("What the cap does")),
-			mcplib.WithString("scripts", mcplib.Required(), mcplib.Description("JSON array of script objects (Cap-Spec v1.1). Each: {name, kind: 'tool'|'handler', runtime: 'repl'|'bash', body, schema?, sandbox?, allowed_hosts?}. At least one kind='tool' script required. allowed_hosts is the egress allowlist for the standard sandbox profile under ai-jail 2.x (an array of bare hostnames; empty means no network access at all).")),
+			mcplib.WithString("purpose", mcplib.Description("The cap's own documentation — the text below '## Purpose' in its CAP.md. Omit to keep the stored text, an explicit empty value clears it. Further sections are written directly in the CAP.md and survive a save and an export unchanged.")),
+			mcplib.WithString("scripts", mcplib.Description("JSON array of script objects (Cap-Spec v1.1). Each: {name, kind: 'tool'|'handler', runtime: 'repl'|'bash', body, schema?, sandbox?, allowed_hosts?}. Required for a NEW cap; omit it to edit an existing cap's metadata only. A script of the same name keeps every field the object omits (kind, runtime, schema, sandbox, allowed_hosts, timeout, lang), an explicitly empty value clears it. allowed_hosts is the egress allowlist for the standard sandbox profile under ai-jail 2.x (bare hostnames; empty means no network).")),
 			mcplib.WithString("tags", mcplib.Description("Comma-separated tags (e.g. 'web,reddit,fetch')")),
-			mcplib.WithString("project", mcplib.Description("Project scope (omit for global)")),
+			mcplib.WithString("project", mcplib.Description("Project to bind the cap to. Omit it to edit an existing cap where it lives, or to bind a new name to the calling project; an explicit project on an existing project-independent cap writes a copy for that project.")),
+			mcplib.WithString("scope", mcplib.Description("Where the cap lives. Omit it to edit an existing cap in the binding it already has (a shipped project-independent cap stays project-independent), or to bind a new name to the calling project — refused when no project can be determined. 'user' makes the cap the same in every project. An explicit 'project' copies an existing project-independent cap into that project.")),
+			mcplib.WithString("expose", mcplib.Description("Publish the cap as an MCP tool in the yesmem_caps server ('tool'). Omit to keep it reachable only through execute_cap, the scheduler and calls from other caps; an omitted value keeps the cap's current answer, an explicit empty value withdraws the tool.")),
 			mcplib.WithBoolean("tested", mcplib.Description("Whether the handler has been verified working")),
 			mcplib.WithString("test_date", mcplib.Description("ISO date when last tested")),
 			mcplib.WithBoolean("auto_active", mcplib.Description("When true, this cap is activated automatically for every new Claude-Code thread — no explicit activate_cap() call needed. Use for caps that should be universally available (e.g. reddit_fetch, git_log_oneline).")),
-			mcplib.WithString("requires", mcplib.Description("Comma-separated adapter declarations the cap needs, e.g. 'store,llm,sh'. Pass it to keep a CAP.md-declared list: an omitted value is re-derived from the script bodies, which does not see an adapter a script only reaches indirectly.")),
+			mcplib.WithString("requires", mcplib.Description("Comma-separated adapter declarations the cap needs, e.g. 'store,llm,sh'. Omitted keeps the stored list (a new cap derives it from the bodies, which misses an adapter a script only reaches indirectly); an empty value clears it.")),
 			mcplib.WithString("actions", mcplib.Description("JSON object mapping action names to instruction text (e.g. {\"setup\": \"Ask for bot token...\", \"teardown\": \"Remove jobs...\"})")),
 		), s.proxyCallFormat("save_cap", formatSimpleMessage))
+
+	s.srv.AddTool(
+		mcplib.NewTool("move_cap",
+			mcplib.WithDescription("Move a capability into a project: the source row is retired and a project-bound row with the same content replaces it. save_cap with an explicit project only writes a copy. Refused for an unsandboxed script (caps.enforce_project_sandbox) or a cap that is not reachable for the stated project. Jobs and thread activations that name the cap start failing outside the destination."),
+			mcplib.WithString("name", mcplib.Required(), mcplib.Description("Capability name")),
+			mcplib.WithString("to_project", mcplib.Required(), mcplib.Description("Absolute path of the project that receives the cap")),
+			mcplib.WithString("project", mcplib.Description("Caller's project (defaults to the session's)")),
+		), s.proxyCallFormat("move_cap", formatSimpleMessage))
 
 	s.srv.AddTool(
 		mcplib.NewTool("cap_proposal_decide",
@@ -1467,16 +1527,16 @@ func (s *Server) registerTools() {
 
 	s.srv.AddTool(
 		mcplib.NewTool("verify_claims",
-			mcplib.WithDescription("Judge a DONE report against the world: the daemon re-derives every claim (commit, branch, test run, diff scope, plan items, evidence ids) instead of believing it. Answer is accepted or blocked with the blocking findings. Pass the report text, or a scratchpad section that holds it."),
+			mcplib.WithDescription("Judge a DONE report against the world: the daemon re-derives every claim (commit, branch, declined push, test run, diff scope, plan items, evidence ids) instead of believing it. Answer is accepted or blocked with the blocking findings. Pass the report text, or a scratchpad section that holds it."),
 			mcplib.WithString("repo", mcplib.Required(), mcplib.Description("Repository the claims are checked against")),
 			mcplib.WithString("report", mcplib.Description("Report text. Omit when passing project and section.")),
 			mcplib.WithString("section", mcplib.Description("Scratchpad section holding the report")),
 			mcplib.WithString("project", mcplib.Description(projectFilterDesc)),
 			mcplib.WithString("base", mcplib.Description("Base revision a diff-scope claim is compared from; rejected with the yesloop-done profile, which derives it")),
 			mcplib.WithString("profile", mcplib.Description("Claim classes the report must contain, e.g. yesloop-done")),
-			mcplib.WithString("policy", mcplib.Description("Class policy: yesloop-done tolerates an unprovable deploy; empty stays strict")),
+			mcplib.WithString("policy", mcplib.Description("Class policy: yesloop-done tolerates an unprovable deploy, a declined push and a merge status token; empty stays strict")),
 			mcplib.WithBoolean("strict", mcplib.Description("Reserve success for a fully proven report")),
-			mcplib.WithString("budget", mcplib.Description("Run budget as a Go duration, e.g. 5m")),
+			mcplib.WithString("budget", mcplib.Description("Run budget as a Go duration, e.g. 30m; capped at done_verify.max_budget")),
 			mcplib.WithString("report_session", mcplib.Description("Session the report belongs to; a cited subagent must descend from it (ignored when a section is given: its agent owns it)")),
 			mcplib.WithString("plan_thread", mcplib.Description("Thread whose plan a [PLAN:] claim is checked against (ignored when a section is given: its agent owns it)")),
 		), s.proxyCall("verify_claims"))
@@ -1608,6 +1668,7 @@ func (s *Server) registerTools() {
 			mcplib.WithNumber("token_budget", mcplib.Description("Max output tokens per agent (0=no limit). The unit is output tokens: input tokens are cumulative and include cache reads")),
 			mcplib.WithNumber("max_turns", mcplib.Description("Max turns (0=unlimited)")),
 			mcplib.WithString("model", mcplib.Description("Model override")),
+			mcplib.WithBoolean("model_override", mcplib.Description("Override enforced agents.default_model")),
 			mcplib.WithString("theme", mcplib.Description("TUI theme for this agent (empty = the theme of the agent type, e.g. yesmem-loop for a yesloop section)")),
 			mcplib.WithString("work_dir", mcplib.Description("Working directory")),
 			mcplib.WithString("backend", mcplib.Description("claude|codex|opencode")),

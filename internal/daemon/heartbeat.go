@@ -77,6 +77,7 @@ func (h *Handler) startAgentHeartbeat(ctx context.Context) {
 				h.sendOrchestratorStatusPing()
 				h.pruneChannelHistory()
 				h.pruneRunDirs()
+				h.pruneCapUsage()
 				tick = 0
 			}
 		}
@@ -201,6 +202,23 @@ func (h *Handler) pruneChannelHistory() {
 	}
 	if messages > 0 || broadcasts > 0 {
 		log.Printf("[heartbeat] pruned %d channel messages and %d read broadcasts past retention", messages, broadcasts)
+	}
+}
+
+// capUsageRetention bounds the table: every cap call appends a row, and the
+// proxies poll several caps per minute.
+const capUsageRetention = 30 * 24 * time.Hour
+
+// pruneCapUsage drops cap_usage rows past retention. Without it the table keeps
+// every cap call forever, the growth pattern the journal already fell into.
+func (h *Handler) pruneCapUsage() {
+	removed, err := h.store.PruneCapUsage(time.Now().Add(-capUsageRetention))
+	if err != nil {
+		log.Printf("[heartbeat] pruning cap usage failed: %v", err)
+		return
+	}
+	if removed > 0 {
+		log.Printf("[heartbeat] pruned %d cap usage rows past retention", removed)
 	}
 }
 
@@ -1441,7 +1459,11 @@ func (h *Handler) respawnAgent(crashed storage.Agent) {
 			// claude agent (YM-64).
 			"backend": crashed.Backend,
 			"model":   crashed.Model,
-			"theme":   crashed.Theme,
+			// The row's model is the effective model this agent was spawned
+			// with; a respawn must not be refused by agents.enforce_model
+			// because the machine default moved since the original spawn.
+			"model_override": true,
+			"theme":          crashed.Theme,
 			// The restart policy travels with the row for the same reason: a
 			// replacement that silently drops it is a different agent (YM-68).
 			"restart_strategy": respawnRestartStrategy(crashed.RestartStrategy),

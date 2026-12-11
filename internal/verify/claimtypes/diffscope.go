@@ -97,7 +97,17 @@ func CheckDiffScope(claim engine.Claim, ctx *engine.Ctx) engine.Verdict {
 		if len(missing) > 0 {
 			details = append(details, "planned but unchanged: "+joinNames(missing))
 		}
-		return engine.Refuted("diff scope mismatch; " + strings.Join(details, "; ")).
+		reason := "diff scope mismatch; " + strings.Join(details, "; ")
+		if wideBase(len(changed), len(planned), len(missing)) {
+			// The mismatch is the report's, but the cause is not always: a base
+			// far behind the branch's fork point drags a whole history into the
+			// diff, and every file of it reads as unplanned. Say which knob moves.
+			reason += fmt.Sprintf("; the base %s spans %d files while the plan names %d, "+
+				"so the base may be behind the branch's fork point; a repository whose "+
+				"integration line is not called main or master declares it as diff_base in %s",
+				short(base), len(changed), len(planned), ProfilePath)
+		}
+		return engine.Refuted(reason).
 			WithCommand(command).
 			WithOutput(output)
 	}
@@ -105,6 +115,17 @@ func CheckDiffScope(claim engine.Claim, ctx *engine.Ctx) engine.Verdict {
 		"the %d changed files match the planned scope exactly", len(changed))).
 		WithCommand(command).
 		WithOutput(output)
+}
+
+// wideBase reports whether a mismatch is more plausibly a base problem than a
+// scope problem: every planned file was touched, and the diff carries far more
+// files than the plan names. A report that changed twenty files while planning one
+// and touched nothing else is a different finding, and stays a plain refutation.
+func wideBase(changed, planned, missing int) bool {
+	if missing > 0 || planned == 0 {
+		return false
+	}
+	return changed >= 20 && changed >= 5*planned
 }
 
 func sortedNames(names map[string]bool) string {

@@ -83,22 +83,29 @@ func TestExtractShellCommandsFromMessages_ExtractsThreeQuoteStyles(t *testing.T)
 	}
 }
 
-func TestExtractShellCommandsFromMessages_IgnoresNonREPLTools(t *testing.T) {
+// Every tool_use that is not a recorder dialect (REPL, the shell tool, Code Mode)
+// carries no pattern: a file edit is not a shell command.
+//
+// This test used to use "Bash" here and assert that its command was dropped —
+// that assertion was the blindness the recorder is being cured of (nothing has
+// been recorded since Claude Code moved from the REPL to its native shell tool),
+// so the negative case moved to a tool that is genuinely unrelated.
+func TestExtractShellCommandsFromMessages_IgnoresUnrelatedTools(t *testing.T) {
 	messages := []any{
 		map[string]any{
 			"role": "assistant",
 			"content": []any{
 				map[string]any{
 					"type":  "tool_use",
-					"name":  "Bash",
-					"input": map[string]any{"command": "sh('foo')"},
+					"name":  "Edit",
+					"input": map[string]any{"file_path": "/tmp/x", "old_string": "a", "new_string": "b"},
 				},
 			},
 		},
 	}
 	cmds := extractShellCommandsFromMessages(messages)
 	if len(cmds) != 0 {
-		t.Errorf("expected 0 (non-REPL tool ignored), got %d: %v", len(cmds), cmds)
+		t.Errorf("expected 0 (unrelated tool ignored), got %d: %v", len(cmds), cmds)
 	}
 }
 

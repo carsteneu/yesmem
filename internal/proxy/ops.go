@@ -100,3 +100,32 @@ func (s *Server) markRequest(fp string) {
 	defer s.retryMu.Unlock()
 	s.lastFingerprint = fp
 }
+
+// isRetryFor is isRetry keyed by thread. The Anthropic handler serves one client
+// and a single slot suffices there; the OpenAI wire carries several sessions
+// through the same proxy, and a global slot would let one session's request mark
+// another session's identical body as a retry — which silently skips that
+// session's recorder and turn counter.
+func (s *Server) isRetryFor(threadID, fp string) bool {
+	if threadID == "" || fp == "" {
+		return false
+	}
+	s.retryMu.RLock()
+	defer s.retryMu.RUnlock()
+	return s.threadFingerprints[threadID] == fp
+}
+
+// markRequestFor records the fingerprint of the request just handled on this
+// thread. An empty thread id or fingerprint records nothing: the entry would
+// match the next request of every session.
+func (s *Server) markRequestFor(threadID, fp string) {
+	if threadID == "" || fp == "" {
+		return
+	}
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	if s.threadFingerprints == nil {
+		s.threadFingerprints = make(map[string]string)
+	}
+	s.threadFingerprints[threadID] = fp
+}

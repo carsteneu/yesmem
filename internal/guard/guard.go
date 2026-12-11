@@ -7,8 +7,12 @@
 package guard
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/carsteneu/yesmem/internal/guardmodel"
 )
@@ -19,7 +23,10 @@ type Decision struct {
 	Decision   string   `json:"decision"` // BLOCK, SUGGEST, PASS, UNAVAILABLE
 	Violations []string `json:"violations,omitempty"`
 	Suggestion string   `json:"suggestion,omitempty"`
-	Detail     string   `json:"detail,omitempty"`
+	// Suggest is the tools question's answer: a ready-to-use call. Kept apart from Suggestion because an
+	// adapter renders a skill as an activation and a call as text.
+	Suggest string `json:"suggest,omitempty"`
+	Detail  string `json:"detail,omitempty"`
 	// Enforceable says whether this tool may be refused at all. A BLOCK for a tool the guard may not enforce
 	// carries false, and the caller renders a check instead of a rejection.
 	Enforceable bool `json:"enforceable,omitempty"`
@@ -47,9 +54,18 @@ type Request struct {
 	Rules string `json:"-"`
 	// DataDir is the installation directory (~/.claude/yesmem). Empty means the default installation.
 	DataDir string `json:"-"`
-	// Purpose selects the prompt template: the guard judges a call, the nudge suggests a skill. One RPC, one
-	// model chain, one cache for both.
+	// Purpose selects the prompt template: the guard judges a call, the nudge suggests a skill, the tools
+	// question suggests a tool. One RPC, one model chain, one cache for all three.
 	Purpose string `json:"purpose,omitempty"`
+	// Caps is the installation's capability catalogue, already rendered as "name — description" lines by the
+	// caller. The tools question reads it; the core holds no store.
+	Caps string `json:"-"`
+	// Plan is the calling thread's active plan, already rendered by the caller. Empty when the thread has
+	// none, which is the normal case outside a loop.
+	Plan string `json:"-"`
+	// IndexedRoots are the project roots the code index answers for. The tools question reads them: advice
+	// naming a code tool for a path outside these roots sends the agent to a search that finds nothing.
+	IndexedRoots []string `json:"-"`
 }
 
 // PurposeGuard is the default purpose: judge a proposed tool call against the rules.
@@ -58,14 +74,16 @@ const PurposeGuard = "guard"
 // Check answers one question of the requested purpose. It always returns a decision; an unanswered call is
 // PASS, never an error the caller has to translate: the guard stays out of the way when it cannot judge.
 func Check(req Request) Decision {
-	// One RPC, two prompt templates: the nudge that suggests a skill is a different question to the same
-	// model. A purpose this core does not know is answered as not implemented, never judged with the wrong
-	// prompt.
+	// One RPC, three prompt templates: the guard judges a call, the nudge suggests a skill, the tools question
+	// suggests a tool. A purpose this core does not know is answered as not implemented, never judged with the
+	// wrong prompt.
 	switch req.Purpose {
 	case "", PurposeGuard:
 		return checkGuard(req)
 	case PurposeNudge:
 		return checkNudge(req)
+	case PurposeTools:
+		return checkTools(req)
 	}
 	return Decision{Decision: "PASS", Detail: "purpose " + req.Purpose + " is not implemented"}
 }
@@ -92,6 +110,16 @@ func checkGuard(req Request) Decision {
 		if decision, judged := checkDeletion(req); judged {
 			return decision
 		}
+		// A deploy replaces the installation under every running session, so it is gated like a deletion and
+		// also reads no model. On 2026-11-18 an unrequested one took the live agents with it.
+		if decision, judged := checkDeployGate(req); judged {
+			return decision
+		}
+		// A project's own shell guard is as final as the deletion gate: it reads no
+		// model, and it names the rule it enforces.
+		if decision, judged := checkShellBlock(req); judged {
+			return decision
+		}
 	}
 	rules := PromptRules(req.Rules)
 	if strings.TrimSpace(rules) == "" {
@@ -99,7 +127,7 @@ func checkGuard(req Request) Decision {
 	}
 	resolution, err := resolve(req.DataDir)
 	if err != nil || resolution.APIKey == "" {
-		return Decision{Decision: "PASS", Detail: "no guard credential"}
+		return shellBlockNotice(req, Decision{Decision: "PASS", Detail: "no guard credential"})
 	}
 	// The harness's addendum is untrusted and bounded: it must not be able to inflate the prompt.
 	context, truncated := truncateContext(req.Context)
@@ -116,7 +144,7 @@ func checkGuard(req Request) Decision {
 	if decision.Decision == "BLOCK" {
 		decision.Enforceable = canBlockTools[tool] || (shellTools[tool] && citesPolicyBlockRule(decision.Violations, blockable))
 	}
-	return decision
+	return shellBlockNotice(req, decision)
 }
 
 // installedRules is the installation's own rules text, the source of the enforceable set. It is read apart
@@ -147,6 +175,13 @@ func canonicalTool(name string) string {
 // out of the excerpt.
 func describe(req Request) string {
 	tool := canonicalTool(req.Tool)
+	// Two questions read this line for two different things: the tools advisor reads the call's shape, the
+	// guard reads its payload — a secret in a write's content is what rule 2 turns on, and cutting the content
+	// to the advisor's shape budget would put it out of the guard's reach.
+	valueCap := maxArgChars
+	if req.Purpose == PurposeTools {
+		valueCap = maxArgValueChars
+	}
 	input := req.ToolInput
 	switch tool {
 	case "Bash":
@@ -173,53 +208,247 @@ func describe(req Request) string {
 			Path      string `json:"path"`
 		}
 		if json.Unmarshal(input, &file) == nil {
+			// file_path first because that is the key the Claude Code hook's tools execute on; opencode's
+			// tools execute on `path`, which the adapter prefers for its own skips. The full argument excerpt
+			// follows the path below, so a call that carries both spellings still shows the other one.
 			if path := firstNonEmpty(file.FilePath, file.FilePathC, file.Path); path != "" {
 				// The path names the file, the arguments say what is written. A write is enforced on its
 				// content alone, and the content is where a secret (rule 2) or an LLM signature (rule 1)
 				// sits; the path alone would leave both unreachable.
-				return tool + ": " + path + " " + excerpt(string(input))
+				return tool + ": " + path + " " + excerpt(string(input), valueCap)
 			}
 		}
 	}
-	return req.Tool + ": " + excerpt(string(input))
+	return req.Tool + ": " + excerpt(string(input), valueCap)
 }
 
 // excerpt bounds the argument text that reaches the prompt. The command and the working directory carry a
-// shell decision, so they are written first: marshalling a map would sort the keys and a long description
-// would push the command past the cap.
-func excerpt(args string) string {
-	var fields map[string]any
-	if json.Unmarshal([]byte(args), &fields) != nil {
-		if len(args) > maxArgChars {
-			return args[:maxArgChars]
-		}
-		return args
+// shell decision, so they are written first.
+//
+// Every key is written in full — escaped, as JSON requires — and only the values are bounded. A key that
+// disappears is not a shorter excerpt, it is a different call: on 30.11.2026 a scratchpad_write with a
+// multi-KB `content` reached the tools advisor as `{"content":"…"}` because the object was cut after its
+// alphabetically first, longest field, and the advisor told the agent that project and section were missing
+// while the call set both.
+//
+// The total stays bounded: an argument that does not fit is left out BY NAME COUNT ("3 further arguments
+// omitted"), never silently. An excerpt without a limit is a prompt a hostile argument object can grow until
+// the endpoint refuses it, and a refused guard request is a guard that does not answer.
+func excerpt(args string, valueCap int) string {
+	fields, ok := orderedFields(args)
+	if !ok {
+		return capText(args, maxArgChars)
 	}
-	head := make([]string, 0, 2)
-	for _, key := range []string{"command", "workdir"} {
-		if value, ok := fields[key]; ok {
-			encoded, _ := json.Marshal(value)
-			head = append(head, `"`+key+`":`+string(encoded))
-			delete(fields, key)
+	ordered := promptOrder(fields)
+
+	// Greedy against the real, escaped length of each part: a value that fits costs what it is worth, not its
+	// share, so a call with one long field still shows the others beside it.
+	budget := maxArgChars - braceAndTrailerChars
+	var parts []string
+	for _, field := range ordered {
+		name := quotedName(field[0])
+		separator := 0
+		if len(parts) > 0 {
+			separator = 1
 		}
+		full := name + ":" + boundedValue(field[1], valueCap)
+		if separator+len(full) <= budget {
+			parts = append(parts, full)
+			budget -= separator + len(full)
+			continue
+		}
+		// Only a value that has to be cut pays for the suffix that announces the cut.
+		room := budget - separator - len(name) - 1 - elisionReserveChars
+		if room < minArgValueChars {
+			break
+		}
+		if room > valueCap {
+			room = valueCap
+		}
+		part := name + ":" + boundedValue(field[1], room)
+		if separator+len(part) > budget {
+			break
+		}
+		parts = append(parts, part)
+		budget -= separator + len(part)
 	}
-	parts := head
-	if len(fields) > 0 {
-		if encoded, err := json.Marshal(fields); err == nil {
-			if rest := strings.TrimSuffix(strings.TrimPrefix(string(encoded), "{"), "}"); rest != "" {
-				parts = append(parts, rest)
+
+	out := "{" + strings.Join(parts, ",") + "}"
+	if omitted := len(ordered) - len(parts); omitted > 0 {
+		noun := " arguments"
+		if omitted == 1 {
+			noun = " argument"
+		}
+		out += " (" + strconv.Itoa(omitted) + " further" + noun + " omitted)"
+	}
+	return out
+}
+
+// promptOrder decides which arguments survive a tight budget, in three groups:
+//
+//  1. command and workdir — a shell decision is read off them;
+//  2. the payload the rules are enforced on (a write's content, an edit's new text, a REPL's code);
+//  3. everything else in the order the caller wrote it.
+//
+// The order is priority, not decoration: a long `oldString` used to spend the budget and push the `newString`
+// out, so rule 2 was looking at the text being replaced instead of the text being written.
+var promptLeadKeys = []string{"command", "workdir", "content", "newString", "new_string", "code"}
+
+func promptOrder(fields [][2]string) [][2]string {
+	ordered := make([][2]string, 0, len(fields))
+	taken := make([]bool, len(fields))
+	for _, lead := range promptLeadKeys {
+		for index, field := range fields {
+			if field[0] == lead {
+				ordered = append(ordered, field)
+				taken[index] = true
 			}
 		}
 	}
-	ordered := "{" + strings.Join(parts, ",") + "}"
-	if len(ordered) > maxArgChars {
-		return ordered[:maxArgChars]
+	for index, field := range fields {
+		if !taken[index] {
+			ordered = append(ordered, field)
+		}
 	}
 	return ordered
 }
 
+// quotedName writes one key as JSON, bounded. Escaping is not decoration: the key is caller text, and an
+// unescaped quote or newline would let an argument forge the prompt's own section headings — exactly what
+// json.Marshal used to prevent when the excerpt was a map.
+func quotedName(key string) string {
+	encoded, err := json.Marshal(cutRunes(key, maxArgNameChars))
+	if err != nil {
+		return `""`
+	}
+	return string(encoded)
+}
+
+// orderedFields reads the argument object as its keys are written. A map would sort them, and the sort is
+// what put the long field first in the first place.
+func orderedFields(args string) ([][2]string, bool) {
+	dec := json.NewDecoder(strings.NewReader(args))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, false
+	}
+	var fields [][2]string
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, false
+		}
+		fields = append(fields, [2]string{key, string(raw)})
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, false
+	}
+	// An argument string that only starts with an object ("{\"a\":1} | jq .") is not an argument object: its
+	// tail would be dropped silently, which is the old code's cut in a new dress.
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return fields, true
+}
+
+// boundedValue cuts one value and says what it holds back. A text value stays a JSON string either way: the
+// prompt is read as a call, and a value that turns into prose reads as a different argument.
+func boundedValue(raw string, limit int) string {
+	var text string
+	if json.Unmarshal([]byte(raw), &text) == nil {
+		// len(raw) is the escaped size, and the escaped size is what the budget counts.
+		if len(raw) <= limit {
+			return raw
+		}
+		return quotedCut(text, limit)
+	}
+	// A structured or numeric value keeps its own shape, compacted: the raw bytes carry the caller's
+	// whitespace and newlines, and a newline inside the prompt is a forged line.
+	if compacted, err := compactJSON(raw); err == nil {
+		raw = compacted
+	}
+	if len(raw) <= limit {
+		return raw
+	}
+	return cutRunes(raw, limit)
+}
+
+// quotedCut bounds a text value, escaping included: a value full of control characters escapes to six times
+// its length, so the head shrinks until the encoded form fits the room the field was given.
+func quotedCut(text string, limit int) string {
+	suffix := " (" + strconv.Itoa(utf8.RuneCountInString(text)) + " chars)"
+	for head := limit; head >= minArgValueChars/4; head /= 2 {
+		encoded, err := json.Marshal(cutRunes(text, head) + suffix)
+		if err == nil && len(encoded) <= limit+elisionReserveChars {
+			return string(encoded)
+		}
+	}
+	encoded, err := json.Marshal("…" + suffix)
+	if err != nil {
+		return `""`
+	}
+	return string(encoded)
+}
+
+// compactJSON removes the whitespace a caller's own encoding carried.
+func compactJSON(raw string) (string, error) {
+	var out bytes.Buffer
+	if err := json.Compact(&out, []byte(raw)); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// cutRunes bounds text at a rune boundary: the prompt is UTF-8, and half a rune is not a character the model
+// can read. Bytes are the budget because the budget is what the endpoint counts.
+func cutRunes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "…"
+}
+
 // maxArgChars is the argument cap the prompt has always used.
 const maxArgChars = 300
+
+// maxArgValueChars is the room one value gets in the tools question, where there is room for it. Above it the
+// value's own content stops being what the advisor needs: it picks a tool from the call's shape.
+const maxArgValueChars = 160
+
+// maxArgNameChars bounds one key. A real parameter name is far shorter; the cap is here for the argument
+// object that writes a paragraph into a key to grow the prompt.
+const maxArgNameChars = 48
+
+// minArgValueChars is the floor a value keeps even when many keys compete for the budget: a key whose value
+// is empty would read as an argument without content.
+const minArgValueChars = 16
+
+// elisionReserveChars covers the suffix a cut value carries ("… (4500 chars)" and its quotes) in the budget
+// of its field.
+const elisionReserveChars = 24
+
+// braceAndTrailerChars is the two braces. The note that names omitted arguments is NOT reserved here: it is
+// only written when arguments are omitted, and reserving it unconditionally would starve the call that fits.
+const braceAndTrailerChars = 2
+
+// omittedNoteChars is how far past maxArgChars the "N further arguments omitted" note may extend the excerpt.
+// The note is the honest part of the bound: without it, fewer arguments would read as fewer arguments.
+const omittedNoteChars = 40
 
 // maxCommandChars bounds the described command. Far above any real command line, far below a prompt the
 // endpoint would refuse.

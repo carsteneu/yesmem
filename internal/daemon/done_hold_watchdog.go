@@ -19,16 +19,16 @@ import (
 // the persisted holds and escalates an undecided one exactly once, at the
 // window the gate already calls max_wait.
 
-// doneHoldWindow is the time a hold may stay undecided before the daemon hands
-// it to the orchestrator on its own. It is the larger of the two limits a run
-// may spend: a pre-check that waits for its slot and then runs is longer than
-// max_wait, and escalating that run would blame the agent for the queue.
+// doneHoldWindow is the time a hold may stay undecided before the daemon hands it to
+// the orchestrator on its own. It has to cover both halves of a run — the wait for the
+// single slot and the run itself, at the largest budget the gate can allow — because
+// escalating inside that span would blame the agent for a run that is still working.
 func (h *Handler) doneHoldWindow() time.Duration {
-	window := h.doneVerifyMaxWait()
-	if budget := h.doneVerifyBudget(); budget > window {
-		return budget
+	run := h.doneVerifyMaxBudget()
+	if budget := h.doneVerifyBudget(); budget > run {
+		run = budget
 	}
-	return window
+	return h.doneVerifyMaxWait() + run
 }
 
 // checkDONEHoldWatchdog is the heartbeat's pass over the held rows. It runs on
@@ -143,8 +143,9 @@ func (h *Handler) dropDONEHold(agentID string) {
 }
 
 // doneUndecidedHoldMessage is the escalation the watchdog owes the orchestrator:
-// that the DONE never arrived, since when it is held, what the class says, and
-// the command that produces a verdict.
+// since when the verdict is held, what the class says, and the command that produces
+// it. It does not claim the payload is missing: a DONE is delivered with its note,
+// so the message may well have arrived — the verdict is what is open.
 func doneUndecidedHoldMessage(agent storage.Agent, hold storage.DONEHold, window time.Duration) string {
 	repo := agent.WorkDir
 	if repo == "" {
@@ -153,16 +154,16 @@ func doneUndecidedHoldMessage(agent storage.Agent, hold storage.DONEHold, window
 	var builder strings.Builder
 	if hold.Kind == doneVerifyPending {
 		fmt.Fprintf(&builder,
-			"DONE-UNDECIDED (%s): agent %s (%s) reported DONE and the pre-check for its report has not finished since %s (window %s). The DONE never reached you. The agent stays paused, and the verdict decides.",
+			"DONE-UNDECIDED (%s): agent %s (%s) reported DONE and the pre-check for its report has not finished since %s (window %s). The agent stays paused, and the verdict decides.",
 			safeAgentText(hold.Kind), safeAgentText(agent.ID), safeAgentText(agent.Section),
 			safeAgentText(hold.HeldSince), window)
 	} else {
 		fmt.Fprintf(&builder,
-			"DONE-UNDECIDED: agent %s (%s) sent a DONE payload, the message never reached you, and the hold has been undecided since %s (window %s). Class: %s. Reason: %s.",
+			"DONE-UNDECIDED: agent %s (%s) reported DONE and the hold has been undecided since %s (window %s). Class: %s. Reason: %s.",
 			safeAgentText(agent.ID), safeAgentText(agent.Section), safeAgentText(hold.HeldSince),
 			window, safeAgentText(hold.Kind), safeAgentText(hold.Reason))
 		fmt.Fprintf(&builder,
-			"\nThe agent is still held and has not corrected the report %s: nothing was discarded, and nothing will happen without a decision.",
+			"\nThe agent is still held on the report %s: nothing was discarded, and nothing will happen without a decision.",
 			safeAgentText(verifyReportSection(agent.Section)))
 	}
 	builder.WriteString("\nThe command that produces a verdict:\n  ")

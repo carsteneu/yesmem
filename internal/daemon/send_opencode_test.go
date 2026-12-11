@@ -499,9 +499,6 @@ func TestHandleSendTo_GuessedCallerDoesNotSuppressDelivery(t *testing.T) {
 	h, _ := mustHandler(t)
 	stub := newPromptStub(t)
 	// Whatever session last spoke through the proxy — here, the target itself.
-	h.activeSessionMu.Lock()
-	h.activeSessionID = sendOcTarget
-	h.activeSessionMu.Unlock()
 
 	// The shape a daemon-internal report has: no sender, no caller evidence.
 	resp := h.Handle(Request{Method: "send_to", Params: map[string]any{
@@ -523,9 +520,6 @@ func TestHandleSendTo_GuessedCallerDoesNotSuppressDelivery(t *testing.T) {
 // there is no session to keep awake or asleep.
 func TestDeliveryCaller_UsesOnlyProvenIdentities(t *testing.T) {
 	h, _ := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = sendOcTarget
-	h.activeSessionMu.Unlock()
 
 	if got := h.deliveryCaller(map[string]any{}); got != "" {
 		t.Errorf("caller = %q, want none — the active-session fallback is not evidence", got)

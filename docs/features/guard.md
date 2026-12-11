@@ -13,13 +13,15 @@ Eingabestrom und keine Terminalausgabe.
 | Anschluss | Vermittlung | Wer |
 |---|---|---|
 | Claude-Code-Hook | `PreToolUse`-Ereignis, Kern im selben Prozess (`internal/hooks`) | Der Hook liest den Aufruf, der Kern urteilt, der Hook rendert `hookSpecificOutput` |
-| Daemon-RPC `guard_check` | Der Daemon ruft denselben Kern (`internal/daemon/handler_guard.go`) | Fuer Harnesses, die nicht Claude Code sind: das opencode-Plugin schickt Werkzeug, Argumente, Arbeitsverzeichnis und Kontext. Eine RPC, zwei Vorlagen: `purpose=guard` urteilt einen Aufruf, `purpose=nudge` sucht die passende Skill im Katalog. |
+| Daemon-RPC `guard_check` | Der Daemon ruft denselben Kern (`internal/daemon/handler_guard.go`) | Fuer Harnesses, die nicht Claude Code sind: das opencode-Plugin schickt Werkzeug, Argumente, Arbeitsverzeichnis und Kontext. Eine RPC, drei Vorlagen: `purpose=guard` urteilt einen Aufruf, `purpose=nudge` sucht die passende Skill im Katalog, `purpose=tools` schlaegt das passende Werkzeug oder den passenden Cap vor (Antwort `{decision, suggest}` mit fertigem Aufruf; die statische Doku steht als Konstante im System-Prompt und ist damit cachebar, Cap-Katalog und Plan des Threads folgen als variabler Teil. Das Plugin fragt hoechstens einmal je Turn und Kollisionsgruppe, gibt bei Timeout PASS und kann einen Aufruf nie verweigern — Verweigerungen bleiben Sache des Rule Guards). |
 
 Der Adapter besitzt die Verdrahtung und die Darstellung, der Kern das Urteil. Beide
 Anschlüsse urteilen deshalb mit demselben Modell, demselben Prompt und derselben
 Regelmenge.
 
-Das opencode-Plugin (`plugins/opencode-yesmem-v2/rule_guard.ts` und `skill_nudge.ts`)
+Das opencode-Plugin (`plugins/opencode-yesmem-v2/rule_guard.ts`, `skill_nudge.ts` und
+`tools_guard.ts`; `pin_tools.ts` haelt die vier meistgebrauchten MCP-Werkzeuge im
+Code-Mode-Katalog, indem es das Anheften erst nach der MCP-Erkennung registriert)
 ist ein solcher Adapter und haelt keine eigene Aufloesung mehr. Es waehlt das Ereignis,
 baut den Kontext, den der Daemon nicht sieht (letzte sechs Gespraechszeilen,
 Feature-Branch-Notiz, `_test.go`-Notiz, zusammen gekappt), ruft `guard_check` und
@@ -125,6 +127,12 @@ Projekt bringt seine eigene `RULES.md` mit, und eine Datei, die die Shell-Regeln
 Empfehlung erklärt, darf die Prüfungen nicht abschalten, die ohne Nachfrage laufen. Eine
 `RULES.md` im Projektverzeichnis beeinflusst deshalb nur den Prompt, also das, was das
 Modell liest, und nicht die Menge, gegen die vollstreckt wird.
+
+Der Shell-Block des Projekts ist die eine Ausnahme, und sie ist eine andere Bauform: er
+kommt nicht aus `RULES.md`, sondern aus `PROJECT_RULES.md`, er trägt seine Regelnummer
+selbst, und er urteilt ohne Modell. Er kann die Menge deshalb nicht verschieben — er fügt
+eine eigene, projekt-eigene Prüfung daneben (siehe unten). Dasselbe gilt für das
+Deploy-Gate: es entscheidet in Code, trägt die Nummer 61 und fragt kein Modell.
 
 ### Woher der Prompt kommt
 
@@ -251,8 +259,58 @@ spricht nur für sich: steht in derselben Zeile noch ein anderer Befehl, urteilt
 liest, ein Kommandoname in einer Variablen — bleibt bei den destruktiven Mustern und bei
 Regel 25, die dort weiterhin durchsetzbar ist.
 
-## Ohne Credential bleibt der Guard inaktiv
+## Das Deploy-Gate
 
+Der zweite deterministische Teil, aus demselben Grund wie das Lösch-Gate: ein Deploy tauscht die Binary und
+startet den Daemon unter allen laufenden Sessions neu. Am 18.11.2026 ging einer ohne Auftrag hinaus und nahm
+jede laufende yesloop mit.
+
+Erkannt werden die Handlungen, die die Installation ersetzen oder den Dienst unter laufenden Sessions neu
+starten: `make deploy`, `make restart-services`, `systemctl --user restart|stop|start yesmem`, `yesmem update`
+und `yesmem daemon --replace`. `systemctl --user status yesmem` bleibt draußen — eine Frage ist keine Tat.
+
+Drei Fälle, alle ohne Modell:
+
+- **erster Versuch einer Sitzung** — verweigert, auch wenn das Freigabewort schon dasteht. Die Verweigerung ist
+  das, was den Deploy bewusst macht, und sie ist dieselbe Disziplin wie beim Lösch-Gate.
+- **Wiederholung ohne Wort** — verweigert, beliebig oft.
+- **Wiederholung mit Wort** — durchgelassen, in einem Kommentar (`freigabe`, `freigegeben`, `genehmigt`,
+  `approved`, `approval`), üblicherweise am Ende: `make deploy  # Freigabe: <wer>`. Der Zähler liegt pro Sitzung
+  in `guard_state.db` (`deploy_refusal`), weil der Hook für jeden Tool-Call ein neuer Prozess ist.
+
+Ohne Sitzungskennung wird verweigert statt gefragt: eine Freigabe, die der Zähler nie ein zweites Mal sehen
+könnte, wäre eine leere Aufforderung.
+
+Bekannte Grenze, benannt statt kaschiert: das Gate liest die Kommandozeile. `go run . update` erreicht denselben
+Effekt über einen Build-Schritt, und ein Skript, das deployt, ist keine Kommandozeile, die der Guard sieht. Dort
+bleibt es bei der Prompt-Regel — und bei der Person, die die Arbeit in Auftrag gegeben hat.
+
+## Der Shell-Block des Projekts
+
+Ein Repository kann einen Befehl sperren, den seine eigene Umgebung nie ausführen darf. Die
+Regel steht als Zeile im Projektblock:
+
+```
+1001. shell-block: ^npm publish
+```
+
+Der Ausdruck dahinter ist eine Go-Regex und wird gegen den Befehl geprüft — bei `Bash` gegen
+das Kommandofeld, bei `REPL` gegen den Code, nicht gegen die Zeile, die das Modell liest.
+Ein Treffer ist ein `BLOCK` mit der Regelnummer und dem Muster als Grund, und zwar bevor
+irgendein Modell gefragt wird: das Projekt entscheidet über sein eigenes Kommando, nicht
+über sein eigenes Urteil.
+
+Gelesen wird ausschließlich der Projektblock. Eine Standardregel kann keinen `shell-block`
+tragen — sonst ließe sich die Durchsetzungsmenge eines Projekts von außen verschieben, und
+genau das schließt `installedRules` an anderer Stelle schon aus. Eine Zeile unterhalb der
+Nummerngrenze 1000 ist Prosa und wird ignoriert.
+
+Ein Muster, das nicht kompiliert, wird verworfen und in der Antwort genannt
+(`shell-block ignored: rule 1001: …`). Ein Tippfehler darf die Sitzung nicht lahmlegen,
+aber ein Wächter, der still aufhört zu wachen, ist schlimmer als einer, den niemand
+geschrieben hat.
+
+## Ohne Credential bleibt der Guard inaktiv
 Ein Abo-Zugang ist kein API-Key. Der Eintrag in `auth.json` hat dann kein
 Schlüsselfeld, und der Guard findet kein Credential: er antwortet `PASS` mit Grund und
 urteilt nichts — außer über den destruktiven Vorcheck und das Lösch-Gate, die ohne Modell

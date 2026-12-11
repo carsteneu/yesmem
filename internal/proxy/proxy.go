@@ -70,7 +70,7 @@ type Config struct {
 	PromptClarifyFirst       bool   // inject [yesmem-clarify-first] clarify only when alternative interpretations produce materially different work
 	PromptCodeToolsFirst     bool   // inject [yesmem-code-tools-first] prefer MCP code-navigation tools over Agent spawns
 	PromptWikiFirst          bool   // inject [yesmem-wiki-first] check per-file wiki BEFORE editing
-	PromptPatternSuggest     bool   // record repeated shell-command shapes for offline cap-suggestion analysis
+	PromptPatternSuggest     bool   // [deprecated] record turn sequences for workflow analysis (record_turn_sequence); shape recording and the pattern hint are not gated here
 	EffortFloor              string // minimum effort level: "low", "medium", "high", "max" (empty = off)
 	SkillEvalInject          string // "true" = verbose eval, "silent" = internal eval only, "false" = disabled
 
@@ -185,9 +185,12 @@ type Server struct {
 	// Daemon connection state — first successful connect flips to true
 	daemonReady atomic.Bool
 
-	// Retry detection (Task #7)
-	retryMu         sync.RWMutex
-	lastFingerprint string
+	// Retry detection (Task #7). lastFingerprint is the Anthropic handler's
+	// single slot; threadFingerprints is the per-thread form the OpenAI wire uses,
+	// where one proxy serves several sessions.
+	retryMu            sync.RWMutex
+	lastFingerprint    string
+	threadFingerprints map[string]string
 
 	// Session start time for temporal annotation in archive blocks
 	sessionStartMu   sync.RWMutex
@@ -810,15 +813,22 @@ func (s *Server) shouldTriggerSawtooth(threadID, model string, totalTokens int) 
 // It logs the numbers the decision was made on: the frozen prefix, the fresh
 // tail and the request overhead on one side, the raw client history and the
 // threshold on the other.
+//
+// The comparison runs in API token units: combinedTokens is our own count of the
+// payload, so it is scaled by the thread's measured actual/estimate ratio before
+// it meets the threshold. Without that, a prefix whose measured size sits far
+// below the threshold still looked expired every time, and every request
+// collapsed and re-froze it.
 func (s *Server) frozenPrefixExpired(reqIdx int, proj, threadID, model string, totalTokens, frozenTokens, freshTokens, overhead int) bool {
 	threshold := s.effectiveTokenThreshold(threadID, model)
 	combinedTokens := frozenTokens + freshTokens + overhead
-	if !shouldInvalidateFrozen(combinedTokens, threshold) {
+	measuredTokens := s.calibratedEstimate(threadID, combinedTokens)
+	if !shouldInvalidateFrozen(measuredTokens, threshold) {
 		return false
 	}
 	if s.logger != nil {
-		s.logger.Printf("[req %d %s tid=%s] SAWTOOTH: frozen prefix expired (combined=%dk > %dk threshold; raw history=%dk, %dk frozen + %dk fresh + %dk overhead)",
-			reqIdx, journalToken(proj), journalToken(threadID), combinedTokens/1000, threshold/1000, totalTokens/1000, frozenTokens/1000, freshTokens/1000, overhead/1000)
+		s.logger.Printf("[req %d %s tid=%s] SAWTOOTH: frozen prefix expired (measured=%dk > %dk threshold; combined=%dk raw, factor=%.2f; raw history=%dk, %dk frozen + %dk fresh + %dk overhead)",
+			reqIdx, journalToken(proj), journalToken(threadID), measuredTokens/1000, threshold/1000, combinedTokens/1000, s.estimateFactor(threadID), totalTokens/1000, frozenTokens/1000, freshTokens/1000, overhead/1000)
 	}
 	return true
 }
@@ -1179,6 +1189,19 @@ func (s *Server) queryDaemon(method string, params map[string]any) (json.RawMess
 }
 
 func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
+	if isGeminiInteractionsPath(r) {
+		s.handleGeminiInteractions(w, r)
+		return
+	}
+	if isGeminiLegacyPath(r) {
+		// The adapter models the Interactions API only. Saying so once beats a
+		// silent pass-through that ships a Gemini URI to the Anthropic target. The
+		// key is constant: the path is client input, and a keyed map over it would
+		// grow without bound.
+		s.warnOnce("gemini-legacy", fmt.Sprintf(
+			"[routing] %s is Gemini's legacy wire — the adapter models /interactions only, forwarding unchanged without injections",
+			journalToken(r.URL.Path)))
+	}
 	if isResponsesPath(r) {
 		s.handleResponses(w, r)
 		return
@@ -1529,7 +1552,15 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	// REPL pattern recording: one record per command of the newest assistant
 	// turn. A retry re-sends the same turn, so recording it again would inflate
 	// the shape counts.
-	if pf.PatternSuggest && proj != "" && !isRetryReq {
+	//
+	// Not gated on pf.PatternSuggest: that flag says what gets PROMPTED, and the
+	// hint it governs is a Claude-only construct (caps_inject.go). Recording is
+	// passive telemetry that feeds that decision later, and gating it on a
+	// profile flag is what left the observation table dead for opencode: the flag
+	// resolves to false for opencode/codex, so nothing downstream ever ran. The
+	// activity gate inside detectReplPatternSuggestion keeps it bounded — a turn
+	// that ran no shell tool and no Code Mode costs no daemon call (YM-147).
+	if proj != "" && !isRetryReq {
 		patternMsgs, _ := req["messages"].([]any)
 		detectReplPatternSuggestion(patternMsgs, daemonProject(proj, projPath), s.queryDaemon)
 	}
@@ -1699,7 +1730,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		decayTracker.LoadFromDB(threadID, decayIdx)
 
 		// Check for existing frozen stubs first
-		frozen := s.frozenStubs.Get(threadID, messages)
+		frozen := s.frozenStubFor(threadID, messages)
 		if frozen != nil {
 			sawtoothCutoff = frozen.Cutoff
 			sawtoothStubs = len(frozen.Messages)
@@ -1734,8 +1765,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 				if n := StripMessagesCacheControl(req, 0, len(frozen.Messages)); n > 0 {
 					s.logger.Printf("[req %d %s tid=%s] SAWTOOTH: stripped %d embedded breakpoints from frozen stubs", reqIdx, journalToken(proj), journalToken(threadID), n)
 				}
-				s.logger.Printf("%s[req %d %s tid=%s] SAWTOOTH: frozen prefix (%d stubs, %dk msg) + %d fresh (%dk msg) + %dk overhead = %dk total%s",
-					colorGreen, reqIdx, journalToken(proj), journalToken(threadID), len(frozen.Messages), frozen.Tokens/1000, len(freshMessages), freshTokens/1000, overhead/1000, combinedTokens/1000, colorReset)
+				s.logger.Printf("%s[req %d %s tid=%s] SAWTOOTH: frozen prefix (%d stubs, %dk msg) + %d fresh (%dk msg) + %dk overhead = %dk raw, %dk measured%s",
+					colorGreen, reqIdx, journalToken(proj), journalToken(threadID), len(frozen.Messages), frozen.Tokens/1000, len(freshMessages), freshTokens/1000, overhead/1000, combinedTokens/1000, s.calibratedEstimate(threadID, combinedTokens)/1000, colorReset)
 				rawMsgTokens := s.countMessageTokens(messages)
 				s.setRawEstimate(threadID, rawMsgTokens+overhead)
 				if s.sawtoothTrigger != nil {
@@ -2488,16 +2519,23 @@ func (s *Server) readAutoTargets() map[string]string {
 // OpenAI target and surfaced at the TUI as a keys-related error) greppable.
 // Flood-guarded: one warning per model per process lifetime.
 func (s *Server) warnRoutingFallback(model, target string) {
+	s.warnOnce(model, fmt.Sprintf("[routing] model %s has no provider route — falling back to %s. Add a provider_targets entry if this is unintentional.", journalToken(model), target))
+}
+
+// warnOnce logs a ready message the first time its key is seen. Flood guard for
+// conditions that hold for every request of a session; the caller has already
+// sanitized every client-supplied value in it.
+func (s *Server) warnOnce(key, message string) {
 	s.routingWarnedMu.Lock()
 	defer s.routingWarnedMu.Unlock()
 	if s.routingWarned == nil {
 		s.routingWarned = make(map[string]bool)
 	}
-	if s.routingWarned[model] {
+	if s.routingWarned[key] {
 		return
 	}
-	s.routingWarned[model] = true
-	log.Printf("[routing] model %s has no provider route — falling back to %s. Add a provider_targets entry if this is unintentional.", journalToken(model), target)
+	s.routingWarned[key] = true
+	log.Print(message)
 }
 
 // resolveAnthropicTarget returns the upstream URL for an Anthropic-format request.

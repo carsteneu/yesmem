@@ -418,6 +418,21 @@ func RunCheck(dataDir string) {
 		}
 	}
 
+	// Issue #178: drop matches whose stored Bash failure the pending command
+	// already corrected (the blamed option is gone) BEFORE the per-bucket
+	// truncation below, so a corrected top match cannot consume a slot and
+	// hide a lower-ranked unrelated warning (5.3 finding). The correction
+	// lifts both the hard block and the warning for this call; the gotcha
+	// itself stays stored for genuine repeats. Only the Bash tool qualifies:
+	// its input IS the command. A REPL body is JavaScript whose shell
+	// strings are not the input itself, so scanning it as shell words would
+	// lift blocks on glued embeddings; file ops never run the stored command
+	// either.
+	if toolName == "Bash" {
+		projectMatches = filterCorrectedMatches(projectMatches, inputStr)
+		globalMatches = filterCorrectedMatches(globalMatches, inputStr)
+	}
+
 	// Limits: 3 project + 2 global, if 0 project → 3 global
 	maxProject := 3
 	maxGlobal := 2
@@ -459,7 +474,7 @@ func RunCheck(dataDir string) {
 	// warns about ran silently. The cap was also the only automatic limit on
 	// repetition, so an escalated gotcha now blocks every matching call until it is
 	// resolved or superseded; that is what an escalation means (YM-342).
-	if bg := findBlockableGotcha(allMatches); bg != nil {
+	if bg := firstBlockableGotcha(allMatches, toolName, inputStr); bg != nil {
 		store.IncrementMatchCounts([]int64{bg.learning.ID})
 		store.IncrementInjectCounts([]int64{bg.learning.ID})
 		blockGotchaCall(bg.learning)
@@ -1171,6 +1186,28 @@ func findBlockableGotcha(matches []matchedGotcha) *matchedGotcha {
 		}
 	}
 	return nil
+}
+
+// filterCorrectedMatches drops matches whose stored Bash failure the pending
+// command already corrected (issue #178): the error excerpt blames an option
+// the stored command carried and the pending command no longer does. Only
+// Bash-origin auto-learned transcripts can prove a correction, so other
+// matches pass through untouched.
+func filterCorrectedMatches(matches []matchedGotcha, pending string) []matchedGotcha {
+	if pending == "" {
+		return matches
+	}
+	// Fresh backing array: `out := matches[:0]` would alias and overwrite
+	// the caller's slice (5.3 finding), which is safe only while both
+	// parents stay dead — a copy keeps this helper honest for any caller.
+	out := make([]matchedGotcha, 0, len(matches))
+	for _, m := range matches {
+		if isBashOriginAutoLearned(&m.learning) && isCorrectedBashCommand(m.learning.Content, pending) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // blockGotchaCall outputs a block response for a gotcha that exceeded the fail threshold.

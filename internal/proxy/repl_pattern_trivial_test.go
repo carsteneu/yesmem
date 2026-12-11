@@ -95,10 +95,6 @@ func TestIsTrivialShape_BashBuiltinsTrivial(t *testing.T) {
 func TestIsTrivialShape_RealCommandsNotTrivial(t *testing.T) {
 	nonTrivial := []string{
 		"sqlite3 ? ?",
-		"go build ?",
-		"go test ? ? ? ?",
-		"make deploy",
-		"make test",
 		"docker run ? ?",
 		"curl ? ?",
 		"sed ? ?",
@@ -106,6 +102,12 @@ func TestIsTrivialShape_RealCommandsNotTrivial(t *testing.T) {
 		"grep ? ?",
 		"rg ? ?",
 	}
+	// "go build", "go test", "make deploy" and "make test" used to be listed here.
+	// Since the hint also fires for shapes no cap covers, they became proposals to
+	// build a cap for a repeated build — the deny-list has to answer "would a
+	// save_cap wrapper help", and for a build runner it would not (cold review,
+	// 09.12.2026). They are asserted trivial in
+	// TestIsTrivialShape_RejectsBuildAndTestRunners.
 	for _, s := range nonTrivial {
 		if isTrivialShape(s) {
 			t.Errorf("%q should NOT be trivial (real command)", s)

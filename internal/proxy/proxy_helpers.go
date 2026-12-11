@@ -608,6 +608,14 @@ func (s *Server) estimateTotalTokens(threadID string, messages []any, overhead i
 		return s.calibratedEstimate(threadID, s.countMessageTokens(messages)+overhead)
 	}
 
+	// A total measured on a collapsed payload counts stubs, not the messages they
+	// stand for. It only describes this request while the same substitution is
+	// still in place; without a frozen prefix the history goes out raw, and
+	// lastActual + tail would understate it by the whole archived part.
+	if s.sawtoothTrigger.GetLastCollapsed(threadID) && (s.frozenStubs == nil || !s.frozenStubs.Has(threadID)) {
+		return s.calibratedEstimate(threadID, s.countMessageTokens(messages)+overhead)
+	}
+
 	// Count only new messages (tail since last response)
 	newMessages := messages[lastMsgCount:]
 	deltaTokens := s.calibratedEstimate(threadID, s.countMessageTokens(newMessages))

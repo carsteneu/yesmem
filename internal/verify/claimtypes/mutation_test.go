@@ -357,8 +357,10 @@ func TestCheckMutationWithoutBaseIsAnEnvironmentGap(t *testing.T) {
 }
 
 // A file no profile covers is not a changed production line: the claim cannot be
-// bound to it, and an empty scope must never read as success.
-func TestCheckMutationWithoutLanguageIsADefect(t *testing.T) {
+// bound to it, and an empty scope must never read as success. Since the rework of
+// 01.12.2026 it is the profile class, not a defect: the report is right about what
+// changed, and the missing piece is the language's entry.
+func TestCheckMutationWithoutLanguageIsAProfileGap(t *testing.T) {
 	repo, base, head := makeMutationRepo(t, "mutationnolanguage",
 		map[string]string{"notes.md": "one\n"},
 		map[string]string{"notes.md": "two\n"},
@@ -366,12 +368,15 @@ func TestCheckMutationWithoutLanguageIsADefect(t *testing.T) {
 
 	verdict := CheckMutation(mutationClaim(head), mutationCtx(t, repo, base))
 
-	if verdict.Status != engine.StatusUnverifiable || verdict.Class != engine.ClassDefect {
-		t.Fatalf("status = %s class = %q (%s), want a defect",
+	if verdict.Status != engine.StatusUnverifiable || verdict.Class != engine.ClassProfileMissing {
+		t.Fatalf("status = %s class = %q (%s), want a profile gap",
 			verdict.Status, verdict.Class, verdict.Reason)
 	}
 	if !strings.Contains(verdict.Reason, "notes.md") {
 		t.Errorf("reason = %q, want it to name the ignored file", verdict.Reason)
+	}
+	if !strings.Contains(verdict.Reason, ".md") {
+		t.Errorf("reason = %q, want it to name the extension", verdict.Reason)
 	}
 }
 

@@ -34,7 +34,7 @@ var goldenRegistry = map[models.PromptProfile][]goldenSpec{
 		{
 			Name:           "001_security_monitor",
 			PreSHA256:      "5fda22b0b65832c00afd8158f0b1d7982a172dc34edbea39b1a0c0db28f5ef7f",
-			FinalSHA256:    "06ba461b25c142b3609ca3fe149e570375ceea4b4010ef20af92368b0c8eb864",
+			FinalSHA256:    "fb59a2617e197e2581ef2bff69db3dd49c0ebbd288bf8a7c78b1f55832c45766",
 			RequiredTokens: claudeRequiredTokens(),
 			ForbiddenTokens: []string{
 				// Codex/OpenAI tokens must never leak into Claude path.
@@ -49,7 +49,7 @@ var goldenRegistry = map[models.PromptProfile][]goldenSpec{
 			Name:            "001_synthetic_codex_openai_parity",
 			Synthetic:       true,
 			PreSHA256:       "ac8cf9ec7297c62f26e761e72291665186015eeca219f47ced73e301be2594f3",
-			FinalSHA256:     "8e2093b67befb542b93d6c1bc0a11b0365a0fc5a92522d37548390d276f1e636",
+			FinalSHA256:     "fcacb6dca7de044792f7ebec2af50dfafff2661059dff0027ec6a3b16c441634",
 			RequiredTokens:  openAIRequiredTokens(),
 			ForbiddenTokens: openAIForbiddenTokens(),
 		},
@@ -59,7 +59,7 @@ var goldenRegistry = map[models.PromptProfile][]goldenSpec{
 			Name:            "001_synthetic_opencode_openai_parity",
 			Synthetic:       true,
 			PreSHA256:       "9bc7f1964dcba0ce77328d8bc6b2e5fa9c14aa96f7a8cedc417a52a3f4e5e0c9",
-			FinalSHA256:     "f96234def5db03e7047a24e24692e4caa320fc75198254453ec67c19aedd7d5b",
+			FinalSHA256:     "807d6e84ccfa756f988eff4f5c0d0b20768cbb549fa0c8bd939893f3c883187a",
 			RequiredTokens:  openAIRequiredTokens(),
 			ForbiddenTokens: openAIForbiddenTokens(),
 		},

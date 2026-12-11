@@ -355,6 +355,7 @@ func los60dSanitizedAt(arg ast.Expr, bindings map[string][]los60dBinding) bool {
 // on the id that reaches the line. A payload with a line break and an escape
 // sequence must stay inside its own journal line on both rewritten paths.
 func TestOpenAITranslateLogsSanitizedIDs(t *testing.T) {
+	t.Setenv("YESMEM_PROXY_DEBUG", "1")
 	hostileID := "toolu_1\n2026/10/23 12:00:00 [req 9 tid=x] upstream 200: forged\nOPENAI-FWD: forged line\x1b[31m"
 	hostileName := "bash\x1b[0m\n[req 9 tid=y] forged"
 	msgs := []OpenAIMessage{
@@ -374,6 +375,7 @@ func TestOpenAITranslateLogsSanitizedIDs(t *testing.T) {
 }
 
 func TestOpenAIReverseLogsSanitizedID(t *testing.T) {
+	t.Setenv("YESMEM_PROXY_DEBUG", "1")
 	hostileID := "toolu_2\n2026/10/23 12:00:00 [req 9 tid=x] upstream 200: forged\nOPENAI-REV: forged line\x1b[31m"
 	out := los60dCaptureLog(t, func() {
 		translateAnthropicUserMsg(map[string]any{

@@ -43,3 +43,30 @@ func (s *Store) SetOpencodeScanState(sourcePath string, state OpencodeScanState)
 	}
 	return nil
 }
+
+// HasBackfill reports whether the one-time backfill named name already ran.
+// It is the schema_backfills marker the scanner's session_part backfill gates
+// on; the marker is only set after the rewind and resets succeeded.
+func (s *Store) HasBackfill(name string) (bool, error) {
+	return s.backfillApplied(name)
+}
+
+// MarkBackfill records that the one-time backfill named name ran.
+func (s *Store) MarkBackfill(name string) error {
+	return s.markBackfillApplied(name)
+}
+
+// SessionHasAssistantMessage reports whether the stored messages of a session
+// contain at least one assistant text row. Tool and thinking rows do not
+// count: a session indexed while only tool parts survived reads as truncated
+// even though it carries assistant-role rows. The session_part backfill uses
+// this to tell truncated sessions from healthy ones.
+func (s *Store) SessionHasAssistantMessage(sessionID string) (bool, error) {
+	var n int
+	err := s.MessagesDB().QueryRow(`SELECT count(*) FROM messages
+		WHERE session_id = ? AND role = 'assistant' AND message_type = 'text'`, sessionID).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("count assistant messages for %s: %w", sessionID, err)
+	}
+	return n > 0, nil
+}

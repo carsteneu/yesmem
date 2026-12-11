@@ -198,15 +198,15 @@ func TestDaemonLLMConstructionSitesDeclareTheirLayers(t *testing.T) {
 	sort.Strings(got)
 
 	want := []string{
-		"daemon.go: literal[]",                    // summarize (Haiku) base client
-		"daemon.go: literal[gate]",                // briefing refinement
-		"daemon.go: literal[throttle,tracker]",    // two-pass summarize
-		"daemon.go: literal[throttle,tracker]",    // two-pass extract
-		"daemon.go: meteredOpts(extract)",         // extraction client
-		"daemon.go: meteredOpts(extract)",         // llm_complete override
-		"daemon.go: meteredOpts(extract)",         // bash-job auto-correct
-		"daemon.go: meteredOpts(quality)+tracker", // quality client
-		"gap_review.go: literal[tracker]",         // gap review
+		"daemon.go: literal[]",                             // summarize (Haiku) base client
+		"daemon.go: literal[gate]",                         // briefing refinement
+		"daemon.go: literal[throttle,tracker]",             // two-pass summarize
+		"daemon.go: literal[throttle,tracker]",             // two-pass extract
+		"daemon.go: llmCompleteOpts(chat|quality|extract)", // llm_complete override
+		"daemon.go: meteredOpts(extract)",                  // extraction client
+		"daemon.go: meteredOpts(extract)",                  // bash-job auto-correct
+		"daemon.go: meteredOpts(quality)+tracker",          // quality client
+		"gap_review.go: literal[tracker]",                  // gap review
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("the daemon's LLM construction sites no longer declare the layers from the inventory in llm_client_factory.go.\n got:\n  %s\n want:\n  %s\nIf a change is intentional, update the inventory AND this list.",
@@ -275,21 +275,37 @@ func optsSignature(arg ast.Expr) string {
 	switch a := arg.(type) {
 	case *ast.CallExpr:
 		fn, ok := a.Fun.(*ast.Ident)
-		if !ok || fn.Name != "meteredOpts" {
+		if !ok {
 			return "UNKNOWN CALL"
 		}
-		if len(a.Args) != 3 {
-			return "meteredOpts UNEXPECTED ARITY"
+		switch fn.Name {
+		case "meteredOpts":
+			if len(a.Args) != 3 {
+				return "meteredOpts UNEXPECTED ARITY"
+			}
+			lit, ok := a.Args[2].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return "meteredOpts with a non-literal bucket"
+			}
+			bucket, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return "meteredOpts with an unquotable bucket"
+			}
+			return "meteredOpts(" + bucket + ")"
+		case "llmCompleteOpts":
+			if len(a.Args) != 4 {
+				return "llmCompleteOpts UNEXPECTED ARITY"
+			}
+			for _, idx := range []int{0, 2, 3} {
+				id, ok := a.Args[idx].(*ast.Ident)
+				if !ok || id.Name == "nil" {
+					return "llmCompleteOpts with nil handle"
+				}
+			}
+			return "llmCompleteOpts(chat|quality|extract)"
+		default:
+			return "UNKNOWN CALL"
 		}
-		lit, ok := a.Args[2].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return "meteredOpts with a non-literal bucket"
-		}
-		bucket, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			return "meteredOpts with an unquotable bucket"
-		}
-		return "meteredOpts(" + bucket + ")"
 	case *ast.CompositeLit:
 		var layers []string
 		for _, elt := range a.Elts {

@@ -15,7 +15,7 @@ At every session start, a briefing is generated and injected as system context.
 6. **Recent Sessions** — 3 detailed + older as one-liners (with narrative handovers, project-filtered)
 7. **Learnings by Category** — max 5 per category, sorted by relevance, with `[ID:xxx]` prefix for signal tracking
 8. **Milestones** — "Milestones we've reached together!" — most emotionally significant sessions (intensity > 0.5, ranked by `intensity × (1 + use_count × 0.2)`, chronological, with intensity labels: Durchbruch ≥0.8, intensiv ≥0.6, lebendig ≥0.4)
-9. **Open Tasks** — unfinished learnings requiring attention, filtered by `task_type`: only `task`, `blocked`, and legacy (empty) items shown. Ideas and stale entries counted separately as summary line: `"(+ X ideas, Y stale — get_learnings(category='unfinished', task_type='idea') zum Abrufen)"`. Rendered line: `- [project] Content (Deadline: Sat 28 March)`. No ID and no age are rendered.
+9. **Open Tasks** — unfinished learnings requiring attention, filtered by `task_type`: only `task`, `blocked`, and legacy (empty) items shown. Ideas and stale entries are counted separately, each group with its own lookup: `(+ 3 ideas — get_learnings(category="unfinished", task_type="idea"); 2 stale — get_learnings(category="unfinished", task_type="stale"))`. Rendered line: `- [project] Content (Deadline: Sat 28 March)`. No ID and no age are rendered.
 10. **Cross-Project Activity** — 90-day window for cross-connections
 11. **Gap Awareness** — "N more learnings per category" + top-5 other projects with depth
 12. **Recurrence Alerts** — recurring pattern warnings from cluster analysis (Phase 4.6)
@@ -119,11 +119,13 @@ While §12 injects condensed CLAUDE.md rules into long sessions, the `RULES.md` 
 
 **Structure:**
 
-`RULES.md` contains two sections:
+`RULES.md` carries three parts: the numbered catalogue, the Decision Policy (which rules may block) and the Skill Catalog. Project deviations do not belong in this file, they belong in `PROJECT_RULES.md`; rules numbered 1000 and up are the checkout's own and may be cited.
 
-1. **Numbered Rules** — Behavioural constraints in imperative form. Examples: "Never auto-commit" (Rule 1), "Check for relevant Skill before acting" (Rule 6), "ALWAYS search memory before answering" (Rule 19), "API calls & Bash: always set timeouts" (Rule 23). `guard.PromptRules` keeps only lines matching `^\d+\.\s` and sends exactly those to the model.
+1. **Numbered Rules** — Behavioural constraints in imperative form. Examples: "Never auto-commit" (Rule 1), "Check for relevant Skill before acting" (Rule 6), "ALWAYS search memory before answering" (Rule 19), "API calls & Bash: always set timeouts" (Rule 23). `guard.PromptRules` sends the numbered catalogue, the Decision Policy as its own binding block, the project-deviation block and the Skill Catalog. A file without numbered lines goes to the model unchanged instead of ending up as an empty catalogue.
 
-2. **Skill Catalog** — a YAML block under `## Skill Catalog`. It is **not** parsed: `guard.PromptRules` cuts the whole section out of the file and appends it verbatim to the rules text, so the model reads the catalog as plain documentation. Format today:
+2. **Decision Policy** — under `## Decision Policy`. It names the rule numbers a `BLOCK` may be enforced on: a policy can narrow the literal set, never widen it. `guard.PromptRules` carries it as its own delimited block (`## Decision Policy (binding: which rules may BLOCK)` … `## End of Decision Policy`).
+
+3. **Skill Catalog** — a YAML block under `## Skill Catalog`. It is **not** parsed: the section travels verbatim as one of the four parts described above, so the model reads the catalog as plain documentation. Format today:
 
 ```yaml
 ## Skill Catalog
@@ -141,7 +143,7 @@ rules:
 - **Loaded by the guard core** — `guard.LoadRules` reads `RULES.md` from the call's `cwd` (falling back to the installation's copy) per call, and the daemon's answer cache is keyed on the resulting prompt text. The plugin sends no rules
 - **Evaluated** — On every tool call, the daemon sends the numbered rules plus the Decision Policy and skill catalog sections to the resolved model and asks for a PASS/BLOCK/SUGGEST decision. The opencode plugin only carries the call and the context to it
 - **Auto-Refresh** — There is no fsnotify watcher and no reload timer. The rules are read per call, so an edit takes effect on the next tool call; the daemon's answer cache (5 s) is keyed on the prompt text, so a change cannot be served from a stale entry
-- **Default rules** — None are hardcoded. Without a local `RULES.md` the guard answers `PASS` with `no rules to judge against`, and there is no built-in Rule 19 or skill rule to fall back on
+- **Default rules** — The standard rule set belongs to the installation: `yesmem setup` writes it to `<dataDir>/RULES.md`, and `LoadRules` judges a project without its own file against exactly that set. A project cannot switch rules off, it can only tighten them via `PROJECT_RULES.md`
 
 **Relationship to CLAUDE.md:**
 
@@ -197,8 +199,8 @@ Active plan tracking with periodic checkpoint reminders to keep Claude on track 
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
-| `set_plan` | `plan` (required), `scope?` | Set active plan, starts checkpoints |
-| `update_plan` | `plan?`, `completed?`, `add?`, `remove?` | Mark items done, add/remove items |
+| `set_plan` | `plan?`, `scope?`, `items?` — `plan` is optional once `items` supplies the structured outline | Set active plan, starts checkpoints |
+| `update_plan` | `plan?`, `completed?`, `add?`, `remove?`, `items?` — `items` replaces the outline entirely | Mark items done, add/remove items |
 | `get_plan` | — | Get current plan status |
 | `complete_plan` | — | Mark plan done, stop checkpoints |
 
@@ -233,9 +235,11 @@ Automatic detection and activation of plan files read during a session:
 
 The proxy intercepts and rewrites Claude Code's system prompt before it reaches the model. Based on analysis of Claude Code's `prompts.ts` source, Anthropic gates better directives behind an internal `USER_TYPE=ant` flag. This feature replicates those improvements.
 
-Configuration uses profile-aware prompt fields: `SharedPrompt`, `ClaudePrompt`, `CodexPrompt`, `OpencodePrompt` (`config.go:138-141`).
+Configuration uses profile-aware prompt fields: `SharedPrompt`, `ClaudePrompt`, `CodexPrompt`, `OpencodePrompt` (`internal/config/config.go:212-215`).
 
-### Three Config Flags (`config.yaml` → `proxy:`)
+### Three Config Flags (`config.yaml` → `claude_prompt:`)
+
+The flags live profile-aware under `claude_prompt:` (or `shared_prompt:`, `codex_prompt:`, `opencode_prompt:`) and are named `prompt_ungate`, `prompt_rewrite`, `prompt_enhance` there. The flat `proxy.prompt_*` keys are only read as deprecated aliases.
 
 | Flag | Default | Effect |
 |------|---------|--------|
@@ -293,9 +297,6 @@ Configuration uses profile-aware prompt fields: `SharedPrompt`, `ClaudePrompt`, 
 ## 8. Knowledge Gaps & Self-Feedback
 
 ### Knowledge Gaps
-- `track_gap(topic, project?)` — record topics Claude couldn't answer
-- `resolve_gap(topic, learning_id?)` — mark gap as filled
-- `get_active_gaps(project?, limit?)` — show open gaps
+Gap maintenance runs as daemon RPC (`track_gap`, `resolve_gap`, `get_active_gaps`) and is served automatically by the proxy — the agent does not call them itself. Open gaps surface in the briefing as "Themen ohne gespeicherte Erfahrung" with hit count and age.
 - Auto-resolve: when `remember()` content matches a gap topic, it's resolved
-- Gaps surface in briefing as "Themen ohne gespeicherte Erfahrung" with hit count and age
 

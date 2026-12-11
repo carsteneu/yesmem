@@ -26,7 +26,7 @@ caps:
     derived_from_hash: a9fde357c76a00fb62ec884bed9a1da6738549a842a749b6c4e09b8e2b375bb7
     revision: 0
   - name: cap_delete
-    derived_from_hash: b55b44369afbbd9e33b26a04f818dcb8013543bf372bc30a83aa4bc6b6bc7be5
+    derived_from_hash: d5b5da94bed3e6c62aee4f3978b7e77856529f4a33e02327af549de4a9db6d4e
     revision: 0
   - name: cap_save_analysis
     derived_from_hash: 55f0f47fd423cc92c15961cec01242c14730295fb523b8ebe4044f30d5ff47ab
@@ -44,7 +44,7 @@ caps:
     derived_from_hash: 97d7895a9ed132d4855b0289cc79b680aa6017fa52840bb348be7fc78663e666
     revision: 0
   - name: proxy_health
-    derived_from_hash: 3805d8cbecef2160cbfd0d808735649fdd1f089e5c0f0e824a7cacf8e236d1c1
+    derived_from_hash: ef719af57fe7953171c3cc9602c1a49eeb9f35b4fc5da9d26f0917d8e9710644
     revision: 0
   - name: reddit
     derived_from_hash: 7edf92551c10b6b0e90d0a79ee11d2f7664048bdca5c1c17f834f6bcbba908ae

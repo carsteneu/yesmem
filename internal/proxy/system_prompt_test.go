@@ -218,6 +218,234 @@ func TestExtractSkillBlock_NoSystemKey(t *testing.T) {
 	}
 }
 
+// opencodeSystemFixture is a recorded opencode 2.3.0 system text: the agent
+// prompt tail, the Code Mode catalog and (shortened) the skills block, in the
+// order opencode joins them. Captured from a headless `opencode run` against a
+// local catch server; see the section briefing.
+func opencodeSystemFixture(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/opencode_system_with_codemode.txt")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	return string(b)
+}
+
+func systemTextRequest(text string) map[string]any {
+	return map[string]any{
+		"system":   []any{map[string]any{"type": "text", "text": text}},
+		"messages": []any{},
+	}
+}
+
+func firstSystemText(req map[string]any) string {
+	system, _ := req["system"].([]any)
+	for _, block := range system {
+		b, _ := block.(map[string]any)
+		if text, ok := b["text"].(string); ok {
+			return text
+		}
+	}
+	return ""
+}
+
+func TestExtractCodeModeBlock_Found(t *testing.T) {
+	got := extractCodeModeBlock(systemTextRequest(opencodeSystemFixture(t)))
+
+	if !strings.HasPrefix(got, "\n\n# Code Mode\n") {
+		t.Errorf("expected the section to start with two newlines and the header, got: %.120q", got)
+	}
+	for _, want := range []string{
+		"## Code Mode tools (call only inside `execute`)",
+		"- yesmem (74 tools, 6 shown)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("section misses %q", want)
+		}
+	}
+	if strings.Contains(got, "<available_skills>") {
+		t.Error("section must stop before the skills block")
+	}
+	if strings.Contains(got, "# Your Model") {
+		t.Error("section must not include the agent prompt ahead of it")
+	}
+}
+
+func TestExtractCodeModeBlock_NotFound(t *testing.T) {
+	got := extractCodeModeBlock(systemTextRequest("Just plain text, no catalog here."))
+	if got != "" {
+		t.Errorf("expected empty, got: %.120q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_NoSystemKey(t *testing.T) {
+	got := extractCodeModeBlock(map[string]any{"messages": []any{}})
+	if got != "" {
+		t.Errorf("expected empty, got: %.120q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_StopsAtNextLevelOneHeading(t *testing.T) {
+	text := "# Code Mode\n\nintro\n\n## Code Mode tools (call only inside `execute`)\n" +
+		"- ns (2 tools)\n  - tools.a.b(): void // x\n\n# Next Section\nbody\n"
+	got := extractCodeModeBlock(systemTextRequest(text))
+
+	if strings.Contains(got, "# Next Section") {
+		t.Errorf("section ran past the next heading: %.200q", got)
+	}
+	if !strings.Contains(got, "tools.a.b(): void") {
+		t.Errorf("section lost the catalog body: %.200q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_IgnoresBlocksTheReplacementKeeps(t *testing.T) {
+	req := map[string]any{
+		"system": []any{
+			map[string]any{"type": "text", "text": "# Agent prompt\nno catalog here\n"},
+			map[string]any{"type": "text", "text": "# Code Mode\n\nintro\n\n## Code Mode tools\n- yesmem (74 tools, 6 shown)\n"},
+		},
+	}
+	if got := extractCodeModeBlock(req); got != "" {
+		t.Errorf("section from a block the replacement keeps would be appended twice, got: %.120q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_StopsAtEnvTrailer(t *testing.T) {
+	text := "# Code Mode\n\nintro\n\n## Code Mode tools (call only inside `execute`)\n" +
+		"- ns (1 tools)\n  - tools.a.b(): void\n\n" +
+		"Today's date: Wed Nov 25 2026\n\nHere is some useful information about the environment you are running in:\n" +
+		"<env>\n  Working directory: /p\n</env>\n"
+	got := extractCodeModeBlock(systemTextRequest(text))
+
+	for _, unwanted := range []string{"Today's date", "<env>", "Working directory"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("env trailer dragged into the section (%q): %.200q", unwanted, got)
+		}
+	}
+	if !strings.Contains(got, "tools.a.b(): void") {
+		t.Errorf("section lost the catalog body: %.200q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_IndentedHeadingInsideCatalogDoesNotEndIt(t *testing.T) {
+	text := "# Code Mode\n\nintro\n\n## Code Mode tools (call only inside `execute`)\n" +
+		"- ns (2 tools)\n  - tools.a.b({\n    # hidden\n  }): void\n  - tools.a.c(): void\n" +
+		"- other (1 tools)\n  - tools.other.d(): void\n"
+	got := extractCodeModeBlock(systemTextRequest(text))
+
+	if !strings.Contains(got, "tools.other.d()") {
+		t.Errorf("an indented heading-like catalog line truncated the section: %.220q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_IndentedSkillsMarkerEndsTheBlock(t *testing.T) {
+	text := "# Code Mode\n\nintro\n\n## Code Mode tools (call only inside `execute`)\n" +
+		"- ns (2 tools)\n  - tools.a.b(): void // x\n\n  <available_skills>\n  <skill><name>a</name></skill>\n  </available_skills>\n"
+	got := extractCodeModeBlock(systemTextRequest(text))
+
+	if strings.Contains(got, "<available_skills>") || strings.Contains(got, "</available_skills>") {
+		t.Errorf("indented skills marker did not end the section: %.200q", got)
+	}
+}
+
+func TestExtractCodeModeBlock_CRLFHeaderIsRecognized(t *testing.T) {
+	text := strings.ReplaceAll("# Code Mode\n\nintro\n\n## Code Mode tools (call only inside `execute`)\n- ns (2 tools)\n", "\n", "\r\n")
+	got := extractCodeModeBlock(systemTextRequest(text))
+
+	if !strings.Contains(got, "## Code Mode tools (call only inside `execute`)") {
+		t.Errorf("CRLF line endings hide the section: %.200q", got)
+	}
+}
+
+func TestCodeModeSectionLooksBroken(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{
+			name: "no mention at all means code mode is off",
+			text: "# Agent\nbody\n",
+			want: false,
+		},
+		{
+			name: "empty catalog has its own one-line form",
+			text: "# Agent\n\nNo Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools.\n",
+			want: false,
+		},
+		{
+			name: "rendered catalog is understood",
+			text: "# Code Mode\n\nintro\n\n## Code Mode tools (call only inside `execute`)\n- ns (1 tools)\n",
+			want: false,
+		},
+		{
+			name: "a mention without a section is a rendering break",
+			text: "# Agent\n\nCode Mode tools are available below.\n## Code Mode Tools\n- ns (1 tools)\n",
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := codeModeSectionLooksBroken(systemTextRequest(tc.text)); got != tc.want {
+				t.Errorf("looksBroken = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyOpenCodeSystemPrompt_PreservesCodeModeAndSkills(t *testing.T) {
+	s := &Server{
+		cfg:                Config{CustomSystemPrompt: CustomSystemPromptConfig{EnabledOpenCode: true}},
+		customSystemPrompt: []byte("TEMPLATE-MARKER"),
+	}
+	req := systemTextRequest(opencodeSystemFixture(t))
+
+	total, codeMode, skills := s.applyOpenCodeSystemPrompt(req, "fake")
+	got := firstSystemText(req)
+
+	if !strings.HasPrefix(got, "TEMPLATE-MARKER") {
+		t.Errorf("template text missing at the start, got: %.120q", got)
+	}
+	if total != len(got) || codeMode == 0 || skills == 0 {
+		t.Errorf("reported sizes total=%d codeMode=%d skills=%d do not match output len=%d", total, codeMode, skills, len(got))
+	}
+	for _, want := range []string{
+		"## Code Mode tools (call only inside `execute`)",
+		"- yesmem (74 tools, 6 shown)",
+		"<available_skills>",
+	} {
+		if n := strings.Count(got, want); n != 1 {
+			t.Errorf("%q occurs %d times, want exactly 1", want, n)
+		}
+	}
+	if n := strings.Count(got, "# Code Mode\n"); n != 1 {
+		t.Errorf("Code Mode header occurs %d times, want exactly 1", n)
+	}
+}
+
+func TestApplyOpenCodeSystemPrompt_WithoutCodeModeSectionKeepsOldOutput(t *testing.T) {
+	s := &Server{
+		cfg:                Config{CustomSystemPrompt: CustomSystemPromptConfig{EnabledOpenCode: true}},
+		customSystemPrompt: []byte("TEMPLATE-MARKER"),
+	}
+	text := "# Your Model\n- Name: x\n\n<available_skills>\n  <skill><name>a</name></skill>\n</available_skills>\n"
+	req := systemTextRequest(text)
+
+	_, codeMode, skills := s.applyOpenCodeSystemPrompt(req, "m")
+	got := firstSystemText(req)
+
+	want := "TEMPLATE-MARKER" + "\n\n<available_skills>\n  <skill><name>a</name></skill>\n</available_skills>"
+	if got != want {
+		t.Errorf("output without a Code Mode section changed.\ngot:  %q\nwant: %q", got, want)
+	}
+	if codeMode != 0 {
+		t.Errorf("codeMode bytes = %d, want 0", codeMode)
+	}
+	if skills == 0 {
+		t.Error("skill block was not reported")
+	}
+}
+
 func TestBuildSystemContext_FillsHostAndDate(t *testing.T) {
 	ctx := buildSystemContext(buildSystemContextOpts{
 		WorkingDir:       "/tmp/test",

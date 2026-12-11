@@ -103,7 +103,7 @@ func TestHandleSaveCap_OwnExportIsNotReimportedAsABundledRevision(t *testing.T) 
 
 	// What ExportAllCaps/WriteCapToDisk puts on disk: the row's own meta,
 	// carrying the locally bumped version.
-	exported := CapMetaToCapFile(*before, "", ProfileStandard)
+	exported := CapMetaToCapFile(*before, "", ProfileStandard, false)
 	if err := capfile.WriteFile(&exported, filepath.Join(dir, "roundtrip")); err != nil {
 		t.Fatalf("export: %v", err)
 	}

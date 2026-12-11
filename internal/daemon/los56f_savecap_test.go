@@ -69,7 +69,8 @@ func TestLos56fGlobalSaveDoesNotSupersedeAnotherProjectsCap(t *testing.T) {
 		t.Fatalf("save beta cap: %s", resp.Error)
 	}
 	if resp := h.handleSaveCap(map[string]any{
-		"name": "shared_tool", "description": "global cap", "scripts": scripts,
+		"scope": "user",
+		"name":  "shared_tool", "description": "global cap", "scripts": scripts,
 	}); resp.Error != "" {
 		t.Fatalf("save global cap: %s", resp.Error)
 	}

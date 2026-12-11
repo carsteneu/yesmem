@@ -7,18 +7,9 @@ import (
 	"github.com/carsteneu/yesmem/internal/storage"
 )
 
-// setActiveSession makes id the session resolveSessionID falls back to — the
-// "last writer" the daemon's own notices used to be attributed to.
-func setActiveSession(h *Handler, id string) {
-	h.activeSessionMu.Lock()
-	h.activeSessionID = id
-	h.activeSessionMu.Unlock()
-}
-
 // A daemon notice must name the daemon, not whichever session wrote last.
 func TestNotifyOrchestrator_CarriesDaemonSender(t *testing.T) {
 	h, _ := mustHandler(t)
-	setActiveSession(h, testOcB)
 
 	agent := storage.Agent{ID: "agent-notice", Project: "p", Section: "yesloop-notice", CallerSession: testOcA}
 	h.notifyOrchestrator(agent, "DEAD_AGENT: agent-notice idle")
@@ -40,7 +31,6 @@ func TestNotifyOrchestrator_CarriesDaemonSender(t *testing.T) {
 // that ACK drains the inbox of the session the sender resolved to.
 func TestNotifyOrchestrator_LeavesForeignInboxUnread(t *testing.T) {
 	h, s := mustHandler(t)
-	setActiveSession(h, testOcB)
 	if _, err := s.SendChannelMessage(testOcB, "someone", "waiting for B", "command"); err != nil {
 		t.Fatal(err)
 	}

@@ -77,7 +77,7 @@ func TestGetReadyReplPatternSuggestionForActiveCaps_OnlyMatchingActive(t *testin
 		t.Fatalf("Record empty: %v", err)
 	}
 
-	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"})
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOnly)
 	if err != nil {
 		t.Fatalf("GetReady reddit-only: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestGetReadyReplPatternSuggestionForActiveCaps_SkipsInactive(t *testing.T) 
 	if err := s.RecordReplPattern("proj", "h-telegram", "cap_telegram__updates", "telegram"); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"})
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOnly)
 	if err != nil {
 		t.Fatalf("GetReady: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestGetReadyReplPatternSuggestionForActiveCaps_SkipsEmptyMatchedCap(t *test
 	if err := s.RecordReplPattern("proj", "h-empty", "git status", ""); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"})
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOnly)
 	if err != nil {
 		t.Fatalf("GetReady: %v", err)
 	}
@@ -117,12 +117,115 @@ func TestGetReadyReplPatternSuggestionForActiveCaps_SkipsEmptyMatchedCap(t *test
 	}
 }
 
+// An uncovered shape is the build-a-cap case: includeUnmatched makes it
+// suggestible without touching the active-cap condition for matched rows.
+func TestGetReadyReplPatternSuggestionForActiveCaps_IncludesUnmatchedWhenAsked(t *testing.T) {
+	s := mustOpen(t)
+	if err := s.RecordReplPattern("proj", "h-empty", "git status", ""); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOrUnmatched)
+	if err != nil {
+		t.Fatalf("GetReady: %v", err)
+	}
+	if p == nil || p.MatchedCap != "" {
+		t.Fatalf("expected the unmatched pattern, got %+v", p)
+	}
+}
+
+// With an empty active list, only the uncovered rows are suggestible under either
+// widened scope: a row matched to a cap this session does not have must keep its
+// suggested_at, otherwise the pattern is consumed without ever being shown.
+func TestGetReadyReplPatternSuggestionForActiveCaps_UnmatchedOnlyWithoutActiveCaps(t *testing.T) {
+	s := mustOpen(t)
+	if err := s.RecordReplPattern("proj", "h-telegram", "cap_telegram__updates", "telegram"); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	for _, scope := range []ReplPatternScope{ReplPatternActiveOrUnmatched, ReplPatternUnmatchedOnly} {
+		if p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, nil, scope); err != nil {
+			t.Fatalf("GetReady: %v", err)
+		} else if p != nil {
+			t.Fatalf("scope %v returned a row matched to an inactive cap: %+v", scope, p)
+		}
+	}
+
+	if err := s.RecordReplPattern("proj", "h-empty", "git status", ""); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	// UnmatchedOnly needs no cap at all: the answer it wants is precisely the
+	// uncovered row.
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, nil, ReplPatternUnmatchedOnly)
+	if err != nil {
+		t.Fatalf("GetReady: %v", err)
+	}
+	if p == nil || p.ShapeHash != "h-empty" {
+		t.Fatalf("expected the unmatched pattern with no active caps, got %+v", p)
+	}
+}
+
+// A covered row keeps priority while it is ready: the existing-cap answer is the
+// first one a caller that can render it should get, even when an uncovered shape
+// was seen more often. The uncovered row stays ready for the next turn.
+func TestGetReadyReplPatternSuggestionForActiveCaps_CoveredRowWinsOrdering(t *testing.T) {
+	s := mustOpen(t)
+	for i := 0; i < 5; i++ {
+		if err := s.RecordReplPattern("proj", "h-empty", "git status", ""); err != nil {
+			t.Fatalf("Record empty: %v", err)
+		}
+	}
+	if err := s.RecordReplPattern("proj", "h-covered", "cap_reddit__posts", "reddit"); err != nil {
+		t.Fatalf("Record covered: %v", err)
+	}
+
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOrUnmatched)
+	if err != nil {
+		t.Fatalf("GetReady: %v", err)
+	}
+	if p == nil || p.MatchedCap != "reddit" {
+		t.Fatalf("the uncovered row with the higher count won: %+v", p)
+	}
+
+	next, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOrUnmatched)
+	if err != nil {
+		t.Fatalf("GetReady: %v", err)
+	}
+	if next == nil || next.ShapeHash != "h-empty" {
+		t.Fatalf("the uncovered row was lost instead of deferred: %+v", next)
+	}
+}
+
+// A caller that cannot render the existing-cap text must not consume a covered
+// row's suggested_at — the hint would be spent without ever being shown, and the
+// row would go quiet for every session of the project.
+func TestGetReadyReplPatternSuggestionForActiveCaps_UnmatchedOnlyLeavesCoveredRowsAlone(t *testing.T) {
+	s := mustOpen(t)
+	if err := s.RecordReplPattern("proj", "h-covered", "cap_reddit__posts", "reddit"); err != nil {
+		t.Fatalf("Record covered: %v", err)
+	}
+
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternUnmatchedOnly)
+	if err != nil {
+		t.Fatalf("GetReady unmatched-only: %v", err)
+	}
+	if p != nil {
+		t.Fatalf("an unmatched-only caller got a covered row: %+v", p)
+	}
+
+	later, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, []string{"reddit"}, ReplPatternActiveOnly)
+	if err != nil {
+		t.Fatalf("GetReady active-only: %v", err)
+	}
+	if later == nil || later.ShapeHash != "h-covered" {
+		t.Fatalf("the covered row's suggested_at was consumed by a caller that cannot use it: %+v", later)
+	}
+}
+
 func TestGetReadyReplPatternSuggestionForActiveCaps_EmptyActiveListReturnsNil(t *testing.T) {
 	s := mustOpen(t)
 	if err := s.RecordReplPattern("proj", "h-reddit", "cap_reddit__posts", "reddit"); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, nil)
+	p, err := s.GetReadyReplPatternSuggestionForActiveCaps("proj", 1, nil, ReplPatternActiveOnly)
 	if err != nil {
 		t.Fatalf("GetReady: %v", err)
 	}

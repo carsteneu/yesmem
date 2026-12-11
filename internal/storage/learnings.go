@@ -154,6 +154,22 @@ func (s *Store) InsertLearningBatch(learnings []*models.Learning) ([]int64, erro
 		}
 	}
 
+	// A learning that names a Claude Code tool parameter reaches an opencode
+	// model through search results, not only through the proxy, so the opencode
+	// spelling is added here — at the one place every write path passes through.
+	for _, l := range learnings {
+		annotated := textutil.AnnotateToolParamNames(l.Content)
+		if annotated == l.Content {
+			continue
+		}
+		l.Content = annotated
+		// A caller may preset the hash (remember computes it before insert,
+		// import carries the exported one). A hash over the pre-annotation text
+		// no longer describes this row, and exact dedup compares hashes across
+		// write paths — so it has to be recomputed from what is stored.
+		l.ContentHash = ""
+	}
+
 	// Bulk-fetch current turn counts BEFORE opening transaction (avoids deadlock with MaxOpenConns=1)
 	projects := make(map[string]bool)
 	hasGlobal := false

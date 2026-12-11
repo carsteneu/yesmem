@@ -796,6 +796,9 @@ sandbox: none
 	}
 }
 
+// The parser refuses the combination when the lock is on (config
+// caps.enforce_project_sandbox); off is the default and is covered in
+// sandbox_lock_switch_test.go.
 func TestParse_ProjectScopeRejectsSandboxNone(t *testing.T) {
 	src := `---
 name: x
@@ -814,7 +817,7 @@ sandbox: none
 
 ` + "```bash\necho hi\n```" + `
 `
-	_, err := Parse([]byte(src))
+	_, err := ParseWithOptions([]byte(src), Options{DefaultScope: "user", EnforceProjectSandbox: true})
 	if err == nil {
 		t.Fatal("expected error for scope=project + sandbox=none, got nil")
 	}

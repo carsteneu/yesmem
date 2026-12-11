@@ -36,6 +36,33 @@ func TestDefault(t *testing.T) {
 	if cfg.Agents.DefaultBackend != "claude" {
 		t.Errorf("default agents.default_backend: got %q, want 'claude'", cfg.Agents.DefaultBackend)
 	}
+	if cfg.Agents.DefaultModel != "" {
+		t.Errorf("default agents.default_model: got %q, want empty (no defaulting)", cfg.Agents.DefaultModel)
+	}
+	if cfg.Agents.EnforceModel {
+		t.Error("default agents.enforce_model: got true, want false (no enforcement)")
+	}
+}
+
+func TestLoadAgentsDefaultAndEnforceModel(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.yaml")
+	os.WriteFile(cfgFile, []byte(`
+agents:
+  default_model: gateway/fast-coder-max
+  enforce_model: true
+`), 0644)
+
+	cfg, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Agents.DefaultModel != "gateway/fast-coder-max" {
+		t.Errorf("agents.default_model: got %q, want 'gateway/fast-coder-max'", cfg.Agents.DefaultModel)
+	}
+	if !cfg.Agents.EnforceModel {
+		t.Error("agents.enforce_model: got false, want true")
+	}
 }
 
 func TestLoadFromFile(t *testing.T) {

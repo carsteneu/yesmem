@@ -6,6 +6,7 @@ tags: [telegram, bot, messaging]
 requires: [store]
 scope: user
 auto_active: true
+expose: tool
 ---
 
 ## Purpose

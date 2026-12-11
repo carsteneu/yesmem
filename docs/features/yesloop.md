@@ -40,7 +40,7 @@ Every YesLoop run moves through the same seven phases. The agent does this itsel
 4. **VERIFY** — full test suite + type checks + lint + golden path + edge cases; loops back to Phase 3 on failure
 5. **REVIEW** — four sub-phases, each with its own evidence: 5.1 self-review (the agent), then 5.2 cold code review, 5.3 consequence & intent and 5.4 security review, each as a separate `task()` subagent with its own `ses_` id. All findings must be fixed autonomously
 6. **DAEMON-VERIFY** — the agent runs `yesmem verify-claims` on its own report and records the accepted verdict in this block. The check belongs to the agent, before the orchestrator hears anything: a refused claim leads back into Phase 3 or 4, depending on its class, and only an accepted verdict opens the next phase
-7. **FINISH** — commit on the agent's own branch, push that branch (and open a PR if configured), report DONE with the commit hash, `send_to` orchestrator. No merge to main, no deploy: those belong to the orchestrator
+7. **FINISH** — commit on the agent's own branch, push that branch (and open a PR if configured), report DONE with the commit hash, `send_to` orchestrator. With `--no-push` the branch stays local instead: no push, no PR, and the report states `[PUSH: no]` where a pushing run states `[BRANCH: <name>]`. No merge to main, no deploy: those belong to the orchestrator
 
 Phase 6 is deterministic: a command, an exit code and the verdict it prints. Nothing in
 it is a judgement call, and the gate reads the same verdict the agent recorded, so the
@@ -56,8 +56,8 @@ Seven defense-in-depth layers cover the known failure modes of autonomous agents
 | 2 — Idle-Self-Check (`yesloop_idle.go`) | Agent stalls with live PID, no DONE claim |
 | 3 — Done-Verify (`yesloop_done_verify.go`) | DONE claimed but Phase 5 Cold Review skipped |
 | 4 — DONE-Guard (`done_gate.go`) | DONE claim with malformed phase blocks |
-| 5 — Dead-Detection (`crashRecovery`) | Agent crashes mid-pipeline |
-| 6 — Hung-Detection (`detectHungAgents`) | Heartbeat stale + dead PID |
+| 5 — Dead-Detection (`crashRecovery`) | Agent crashes mid-pipeline: dead PID or no bound process (PID 0) |
+| 6 — Stagnation monitor (`yesloop_stagnation.go`) | Live PID and active stream, but no scratchpad write or phase change: relay after 1h, escalation to NUDGED after about 2.5h (`stagnationThreshold` 1h, `stagnationMaxRefires` 3 at 30m) |
 | 7 — Claim verification (`done_gate_verify.go`) | A formally correct report whose claims are false |
 
 Layers 2 and 3 walk the agent through a relay protocol. Layer 2 fires when the stream goes idle for 10 min with a live PID; Layer 3 fires on DONE-claims and requires a `BEWEISEN` marker + `send_to orchestrator:` line + 7 COMPLETE phase blocks to terminate. Neither layer stops the agent when the protocol runs out: it leaves a note on the row, sends one informational notice to the orchestrator and the agent keeps running. Only the DONE verdict pauses an agent, because there the agent has to wait for an answer.
@@ -86,51 +86,57 @@ Outcomes:
 | judged under a weaker profile | defect: the rule set is named, a new verdict is asked for |
 | pre-check still running | `DONE-PENDING-VERIFY` with the fixed wait text, decided on the next tick |
 
-`done_verify.enabled` is the global switch and defaults to on. `done_verify.budget` bounds
-one direct run. The wait ceiling that belonged to the gate's own queue is gone with the
+`done_verify.enabled` is the global switch and defaults to on. `done_verify.budget` is the
+default budget of one run (20m), `done_verify.max_budget` its ceiling (45m); a project may
+raise its own budget in `.yesmem/verify.yaml` up to that ceiling. The wait ceiling that
+belonged to the gate's own queue is gone with the
 queue: a direct call waits for its own answer, and one slot admits one verification at a
 time so two suites never compete with each other. The indexer brake the queue had is gone
 with it, so a verification can now share the machine with an indexing run.
 
-### The DONE payload: decided before it is delivered
+### The DONE payload: delivered, with its verdict
 
 The gate acts on the scratchpad; the same verdict decides the wire. A `send_to` whose
-first non-blank line announces DONE (`[DONE]` or `DONE:`) does not leave the daemon
-before it is settled, and the answer comes from the same registry:
+first non-blank line announces DONE (`[DONE]` or `DONE:`) is settled against the same
+registry before it is stored. The judgement holds the verdict back, never the message:
 
 | Situation at send time | Delivery |
 |---|---|
 | fresh accepted verdict under the loop's rule set | delivered in the same call, with `verdict: accepted (pre-check)` appended to the payload; nothing runs |
-| no verdict, a stale one, a refused one, a weaker rule set | withheld: the sender gets the defect message with its `yesmem verify-claims` command, and the orchestrator gets a `DONE-WITHHELD` notice at once — the class, the fact that the message did not arrive, and the full command — never the DONE |
-| third withheld attempt on one report | escalation to the orchestrator, the agent waits |
+| no verdict, a stale one, a refused one, a weaker rule set | delivered in the same call, with `verdict: WITHHELD (<class>, Runde N/3): <reason>`, the findings and the full `yesmem verify-claims` command appended; the agent stays held |
+| third blocked decision on one report | the same delivery, marked `escalated` and carrying the round notes and the open question; the agent waits |
 
 A message without a DONE payload is not inspected. `send_to` stays infrastructure for
 relays, questions and status lines: the check costs one prefix test on the trimmed body
 and touches neither the registry nor git. The prefix test is a fast lane, not the
 enforcement: a DONE phrased some other way still reaches the orchestrator, and the gate's
-tick on the scratchpad is what judges it. The hold is scoped to the loop's sections
+tick on the scratchpad is what judges it. The check is scoped to the loop's sections
 (`yesloop-`, `yesresearch-`) and to the caller session those agents report to, so a
 generic spawned agent's handover sentence and a DONE addressed elsewhere travel
 unchanged. Deciding a DONE costs the verdict lookup plus three `git` calls for the key,
-tens of milliseconds; the withheld path adds one pause and one notice to the
-orchestrator, and the sender's answer is the tool result of its own call.
+tens of milliseconds; the withheld path adds one pause, and the sender's answer is the
+tool result of its own call: `withheld: true` and a `notice` that says the payload was
+delivered with its note.
 
-Because a delivered DONE carries its verdict line, the release needs no second message:
-the gate's next tick finds the decision already taken and its notice already paid, and
-the agent row carries the state. That line is a hint, not an attestation: it travels the
-same unauthenticated channel as the payload. A withheld message is deferred, not
-cancelled: if the verdict lands before the agent sends again, the release tells it to
-resend the payload instead of declaring it finished.
+Because the note travels inside the DONE, the orchestrator needs no second message: the
+gate's next tick finds the decision already taken and its notice already paid, and the
+agent row carries the state. That line is a hint, not an attestation: it travels the same
+unauthenticated channel as the payload, and an agent can write the same string into its own
+body. The daemon's line is appended after the payload, so a reader takes the last `verdict:`
+line, never the first; a forged `accepted` line cannot turn a withheld verdict into a
+released one. A held agent corrects its report and sends DONE again; a verdict for the
+corrected report releases it — and clears a pending escalation — without asking for another
+send, because the payload already arrived.
 
 ### Silence is impossible
 
-A withheld DONE is a message nobody may have to wait for. Three escapes used to remain,
-and all three are closed:
+A DONE is never swallowed. A message nobody has to wait for, and no path that depends on
+the agent doing anything else:
 
-- **The notice is immediate.** The moment the delivery check withholds a DONE, the
-  orchestrator gets `DONE-WITHHELD` with the class, the reason and the full
-  `yesmem verify-claims` command. It does not wait for the third round, and it does not
-  depend on the agent doing anything else.
+- **The message goes through.** The moment the delivery check withholds a DONE's verdict,
+  the orchestrator has the DONE itself with the class, the reason, the findings and the
+  full `yesmem verify-claims` command in its note. It does not wait for the third round,
+  and no second notice repeats what the message already says.
 - **The clock survives the daemon.** A hold is persisted with the fingerprint of the
   report it is about and the decision it stands for (`done_verify_holds`). A daemon restart
   loses the in-memory state, which the next tick re-derives from the report, but not the

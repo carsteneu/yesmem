@@ -7,6 +7,7 @@ requires: [store]
 scope: user
 tested: true
 auto_active: true
+expose: tool
 ---
 
 ## Purpose
@@ -477,7 +478,25 @@ GARBLED_NOTE=""
 if [ "$GARBLED" -gt 0 ] 2>/dev/null; then
   GARBLED_NOTE=" | counter read broken: a counter value was not a number or longer than 18 digits and counts as zero"
 fi
-SUMMARY="$STATUS: A$API_TOTAL($API_OVLD/$API_RATE) F$FORK_COUNT K$KA_TOTAL($KA_OV1K$KA_TIMEOUT_SUFFIX) R$RESTARTS SF$SCHED_FAIL C$CACHE_LOW/$CACHE_TOTAL D$DS_ERR N$CONN_ERR T$DAEMON_TO$KA_TIMEOUT_NOTE$GARBLED_NOTE"
+# The verdict is read by a human deciding whether to act on it, so it names what is
+# non-zero in words. The single-letter form (A/F/K/SF/C/D/N/T) made the reader decode
+# the report instead of reading it — the alert that prompted this carried exactly one
+# restart and one rate-limited call, and said "A0(0/0) F0 K0(0) R1 SF0 C0/0 D0 N0 T0"
+# (2026-11-16). The raw counters follow, so a report still compares with older ones.
+NOTES=""
+note() { if [ "$2" -gt 0 ] 2>/dev/null; then NOTES="${NOTES:+$NOTES, }$2 $1"; fi; return 0; }
+note "API error(s) ($API_OVLD overloaded, $API_RATE rate limited)" "$API_TOTAL"
+note "fork call(s)" "$FORK_COUNT"
+note "keepalive ping(s) over 1k cache write" "$KA_OV1K"
+note "keepalive ping timeout(s)" "$KA_TIMEOUT"
+note "proxy restart(s)" "$RESTARTS"
+note "failed scheduled job(s)" "$SCHED_FAIL"
+note "cache sample(s) below threshold, of $CACHE_TOTAL" "$CACHE_LOW"
+note "stream error(s)" "$DS_ERR"
+note "connection error(s)" "$CONN_ERR"
+note "daemon timeout(s)" "$DAEMON_TO"
+if [ -z "$NOTES" ]; then NOTES="no counter is non-zero"; fi
+SUMMARY="$STATUS — $NOTES | raw: api $API_TOTAL ($API_OVLD overloaded/$API_RATE rate limited), forks $FORK_COUNT, pings $KA_TOTAL ($KA_OV1K over 1k$KA_TIMEOUT_SUFFIX), restarts $RESTARTS, sched-fail $SCHED_FAIL, cache $CACHE_LOW/$CACHE_TOTAL, stream-err $DS_ERR, conn-err $CONN_ERR, daemon-timeouts $DAEMON_TO$KA_TIMEOUT_NOTE$GARBLED_NOTE"
 
 # The JSON payloads are built with printf, never with nested double quotes: an
 # unescaped quote inside the assignment broke the whole script (exit 2).

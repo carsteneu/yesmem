@@ -329,8 +329,9 @@ Der Daemon prüft den Bericht nicht mehr selbst. Er liest ein Urteil, das vor de
 DONE-Meldung entstand: `yesmem verify-claims` mit `--profile yesloop-done --policy
 yesloop-done --strict` (Section, Report-Session und Plan-Thread wie in der yesloop-Skill).
 Exit 0 heißt `accepted`, dann setzt du das DONE ab; Exit 1 heißt `blocked`, dann
-korrigierst du und prüfst erneut. Ein DONE ohne frisches Urteil blockt der Daemon als
-Defekt und druckt den vollständigen Befehl. Danach meldet er `DONE-VERIFIED` oder
+korrigierst du und prüfst erneut. Der DONE geht in beiden Fällen durch: ohne Urteil kommt
+er mit `verdict: WITHHELD (<klasse>, Runde N/3)` und dem vollständigen Befehl an, und der
+Daemon hält dich, bis ein Urteil dich löst. Danach meldet er `DONE-VERIFIED` oder
 `DONE-VERIFY-BLOCKED` mit einer Findings-Tabelle.
 
 ## DONE-Gate Hardening (Section 11)
@@ -775,8 +776,9 @@ update_agent_status(phase="Phase 6/7 DAEMON-VERIFY")
   `yesmem verify-claims --repo <worktree> --project <project> --section <your-section>-verify --profile yesloop-done --policy yesloop-done --strict`
 - Exit 0 means `accepted` and opens Phase 7. Exit 1 means `blocked`; `refuted` or `defect`
   send you back into VERIFY or EXECUTE, `environment`, `limit` and `error` go to the
-  orchestrator. A DONE without a fresh accepted verdict is withheld by the daemon, and the
-  orchestrator is told about the hold.
+  orchestrator. A DONE without a fresh accepted verdict still reaches the orchestrator: it
+  arrives with `verdict: WITHHELD (<class>, Runde N/3)` and the findings, and the daemon
+  keeps you paused until a verdict releases you.
 
 ### Phase 7/7: DELIVER
 ```

@@ -26,8 +26,8 @@ func TestLos62aHealthIgnoresCommitSubjectThatNamesAnError(t *testing.T) {
 	if res.broadcast != "" {
 		t.Errorf("four commit subjects naming an error alerted:\n%s", res.broadcast)
 	}
-	if !strings.Contains(res.stored, "A0(0/0)") {
-		t.Errorf("stored report = %s, want A0(0/0): a commit subject is not a provider answer", res.stored)
+	if !strings.Contains(res.stored, "api 0 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 0 (0 overloaded/0 rate limited): a commit subject is not a provider answer", res.stored)
 	}
 	if !strings.Contains(res.stored, `"status":"healthy"`) {
 		t.Errorf("stored report = %s, want healthy", res.stored)
@@ -47,11 +47,11 @@ func TestLos62aHealthIgnoresTheProjectSlotOfThePrefix(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if strings.Contains(res.stored, "A4") || strings.Contains(res.stored, "critical") {
+	if strings.Contains(res.stored, "api 4") || strings.Contains(res.stored, "critical") {
 		t.Errorf("stored report = %s, want the prefix slot to count nowhere", res.stored)
 	}
-	if !strings.Contains(res.stored, "A0(0/0)") {
-		t.Errorf("stored report = %s, want A0(0/0)", res.stored)
+	if !strings.Contains(res.stored, "api 0 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 0 (0 overloaded/0 rate limited)", res.stored)
 	}
 }
 
@@ -66,11 +66,11 @@ func TestLos62aHealthCountsAColouredTransportFailure(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/0)") {
-		t.Errorf("stored report = %s, want A1(0/0): the colour is decoration, not the message", res.stored)
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 1 (0 overloaded/0 rate limited): the colour is decoration, not the message", res.stored)
 	}
-	if !strings.Contains(res.stored, "N1") {
-		t.Errorf("stored report = %s, want N1: the refused connection is still a refused connection", res.stored)
+	if !strings.Contains(res.stored, "conn-err 1,") {
+		t.Errorf("stored report = %s, want conn-err 1: the refused connection is still a refused connection", res.stored)
 	}
 }
 
@@ -85,9 +85,9 @@ func TestLos62aHealthIgnoresCommitSubjectInEveryCounter(t *testing.T) {
 		repeats  int
 		notThere []string
 	}{
-		{"restart line", "log listening on 127.0.0.1:3456 threshold=525000", 6, []string{"R6", "critical"}},
-		{"daemon timeout", "fix error: i/o timeout in the daemon retry", 4, []string{"T4", "degraded"}},
-		{"invalid key", "fix deepseek error: invalid api key handling", 1, []string{"D1", "critical"}},
+		{"restart line", "log listening on 127.0.0.1:3456 threshold=525000", 6, []string{"restarts 6", "critical"}},
+		{"daemon timeout", "fix error: i/o timeout in the daemon retry", 4, []string{"daemon-timeouts 4", "degraded"}},
+		{"invalid key", "fix deepseek error: invalid api key handling", 1, []string{"stream-err 1", "critical"}},
 	}
 
 	for _, tc := range cases {
@@ -119,8 +119,8 @@ func TestLos62aHealthStillCountsAFramedProviderError(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/0)") {
-		t.Errorf("stored report = %s, want A1(0/0): one framed failure, its body is not a second one", res.stored)
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 1 (0 overloaded/0 rate limited): one framed failure, its body is not a second one", res.stored)
 	}
 	if strings.Contains(res.stored, "critical") {
 		t.Errorf("stored report = %s, want no critical verdict from body text", res.stored)

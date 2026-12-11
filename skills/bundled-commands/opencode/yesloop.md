@@ -99,6 +99,8 @@ Use `<worktree>/.yesmem/tmp/` instead. Project-local, always writable from any a
 **inline** — User explicitly requested inline. Run in current context.
 **scheduled** — User asked for recurring work. Use yesmem_schedule.
 
+**Flags of the /yesloop command:** `--inline` runs in the current session, `--merge` tells the agent the orchestrator wants the branch pushed for a PR, `--no-push` keeps the branch local (no push, no PR — the report states `[PUSH: no]` instead of `[BRANCH: <name>]`). A `--no-push` run is a full loop: same phases, same gates, only the delivery stays in the worktree branch. `[PUSH: no]` is declared only when the invocation carried `--no-push`: a failed push is not a declined push, and the failure is reported as such.
+
 ## Definition of DONE
 
 DONE is a contract, not a feeling. Status is DONE only when ALL seven phase sections exist in scratchpad and each carries `**Status:** COMPLETE`.
@@ -416,6 +418,8 @@ update_agent_status(phase="Phase 6/7 DAEMON-VERIFY")
   liest ein Urteil, das vorher entstand, unter einem Schlüssel aus Berichtstext, HEAD,
   Branch, Plan und Report-Session. Die Reihenfolge: letzter Commit, Plan abschließen
   (keine offenen Schritte), Push, dann den Befehl oben mit Exit 0, erst dann das DONE.
+  Bei `--no-push` entfällt der Push; der Bericht trägt dann `[PUSH: no]` statt
+  `[BRANCH: <name>]`.
   Eine Plan-Schreibung nach dem Lauf entwertet das Urteil. Fehlt das Urteil oder ist es
   veraltet, blockt der Daemon als Defekt und druckt den Befehl.
 - **Die Prüfung ist eine Phase, kein Ermessen:** Exit 0 heißt `accepted` und öffnet
@@ -431,7 +435,7 @@ update_agent_status(phase="Phase 7/7 FINISH")
 **Deploy required:** yes (binary/skill/cap/code change) | no (docs/config only)
 **Deploy executed:** yes — <evidence: make build output, md5sum diff>
   | no — <REASON. Default: BLOCKED, escalate to orchestrator>
-**Branch pushed:** yes — <git log origin/<branch> -1 output> | no — <reason>
+**Branch pushed:** yes — <git log origin/<branch> -1 output> | no — <reason: --no-push when the run carried the flag, otherwise why the push failed>
 **PR created:** yes — <url> | no — left for orchestrator
 **Merged to main:** NO — agents do not merge (merge is orchestrator-only)
 **Worktree:** kept (pending merge confirmation)
@@ -446,6 +450,7 @@ update_agent_status(phase="Phase 7/7 FINISH")
 
 - **Merge policy: Agents NEVER merge to main themselves.**
   - Default: push the worktree branch to origin, create a PR (or leave for the orchestrator to create one), then `send_to caller_session: "[DONE] [DEPLOY: <status>] [COMMIT: <hash>] [BRANCH: <name>] [MERGE: pending-PR] <summary>"`. Markers are parsed by orchestrator — keep leading, free-text summary after.
+  - `--no-push` flag on the /yesloop command means the run keeps its branch local: no push, no PR, and the report states `[PUSH: no]` instead of `[BRANCH: <name>]`. The DONE payload then carries `[PUSH: no]` in place of `[BRANCH: <name>]` and `[MERGE: no]`, and the work sits in the worktree branch until the orchestrator decides what to do with it. Merge and deploy remain the orchestrator's business in this mode too. Only the flag authorises this form: a push that failed is reported as a failure, never as a declined push.
   - `--merge` flag on the /yesloop command means the **orchestrator** requested auto-merge after PR checks pass. Even then the agent only pushes the branch and reports the PR URL — it does not run `git merge main` / `git checkout main && git merge <branch>` itself. The orchestrator handles the merge.
   - Running `git checkout main` + `git merge <branch>` inside the agent's Phase 6 is ALWAYS wrong, regardless of flag, confidence, or test results. The agent's git scope is its worktree branch. Main is the orchestrator's scope.
   - Rationale: the orchestrator owns release decisions, rollback, commit-message control, and PR review. A self-merge bypasses all four.

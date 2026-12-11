@@ -136,7 +136,7 @@ Each injection can be toggled individually. Default: all `true` except as noted.
 | `prompt_code_tools_first` | bool | `true` | `[yesmem-code-tools-first]` Prefer MCP code-navigation tools over agent spawns. |
 | `prompt_wiki_first` | bool | `true` | `[yesmem-wiki-first]` Check the project wiki before broad exploration. |
 | `prompt_fable` | bool | `true` | `[yesmem-fable]` Baseline/rollback/readback discipline for high-stakes changes. |
-| `prompt_pattern_suggest` | bool | `true` | Record repeated shell-command shapes for cap-suggestion analysis. |
+| `prompt_pattern_suggest` | bool | `true` | Record turn sequences for workflow analysis (`record_turn_sequence`). Shape recording is dialect-driven and the pattern hint follows the client profile, so `false` changes neither. |
 | `effort_floor` | string | `""` | Minimum effort level: `low`, `medium`, `high`, `max`. Empty = off. |
 | `skill_eval_inject` | string | `silent` | `true` (verbose eval output), `silent` (internal eval only), `false` (disabled). |
 
@@ -474,3 +474,32 @@ Per-million-token pricing for budget tracking. Configurable without rebuild.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `caps_dir` | string | `~/.claude/caps/` | Directory for CAP.md capability files. Runtime-agnostic storage for reusable tool definitions. |
+
+## caps — Capability Policy
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `caps.enforce_project_sandbox` | bool | `false` | Refuse `sandbox: none` on a project-bound cap. When off, a project cap may run unsandboxed. |
+
+The daemon passes the switch to every place that decides the question, through
+one value: the `CAP.md` parse of the disk sync and the caps-directory watcher,
+`save_cap`, `move_cap`, the export, and the run paths (`execute_cap` and the
+scheduler). With `true` a project-bound cap may not carry an unsandboxed script —
+the request is refused with a pointer at `scope: user`, which stays allowed in
+both settings. Code that reads a CAP.md outside the daemon has no configuration
+to consult (the installer's conflict check); the `capfile` package's bare entry
+points therefore carry the off policy, the documented default.
+
+A metadata-only save keeps its exemption: editing description or tags of a cap
+that already is project-bound with an unsandboxed script does not fail, it logs.
+The exemption is not a way into that state and not a way out of it.
+
+"Unsandboxed" is what it says: a cap that runs with `sandbox: none` is not
+confined to its work directory, so it can write its own CAP.md, the caps
+directory and any other host path an ordinary process reaches. That is the
+decision the switch makes optional, and the reason the daemon masks the caps
+directory for sandboxed runs.
+
+The switch is read when the daemon starts; a change needs a daemon restart
+(`yesmem restart`). The daemon logs one line at startup naming the active value.
+

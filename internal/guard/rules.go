@@ -10,7 +10,12 @@ import (
 
 // maxContextChars bounds the harness's addendum. The context is untrusted input and the adapter must not be
 // able to inflate the prompt with it; a truncated context is reported in the verdict.
-const maxContextChars = 4000
+//
+// It must equal MAX_TOOLS_CONTEXT_CHARS in plugins/opencode-yesmem-v2/tools_guard.ts: the adapter builds the
+// context, this core keeps it, and while the two disagreed at 4000 against 10000 every tools question silently
+// lost more than half of it — the user's requirement included. TestContextBudgetMatchesTheAdapter holds them
+// together.
+const maxContextChars = 10000
 
 // projectRuleNumberFloor is the first number a project's own rule may use.
 //

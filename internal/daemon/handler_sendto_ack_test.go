@@ -161,9 +161,6 @@ func TestSendTo_GuessedSenderDoesNotDropStatusMessages(t *testing.T) {
 	}
 	// The request carries no identity, so the sender resolves to the global
 	// active-session guess — which names the target here.
-	h.activeSessionMu.Lock()
-	h.activeSessionID = testOcA
-	h.activeSessionMu.Unlock()
 
 	resp := h.Handle(Request{Method: "send_to", Params: map[string]any{
 		"target": testOcA, "content": "status report", "msg_type": "status",
@@ -214,9 +211,6 @@ func TestSendTo_GlobalFallbackSenderDoesNotAck(t *testing.T) {
 	if _, err := s.SendChannelMessage(testOcB, "someone", "for B", "command"); err != nil {
 		t.Fatal(err)
 	}
-	h.activeSessionMu.Lock()
-	h.activeSessionID = testOcB
-	h.activeSessionMu.Unlock()
 	resp := h.Handle(Request{Method: "send_to", Params: map[string]any{
 		"target": "orchestrator", "content": "hi",
 	}})

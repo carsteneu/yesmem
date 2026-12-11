@@ -42,6 +42,12 @@ type ToolCallEntry struct {
 // sends lowercase ones and names its shell tool "shell" instead of "bash".
 // Detection reads the class, never the raw name, so a loop is visible in every
 // dialect.
+//
+// "execute" (opencode Code Mode) has its own class, not the shell class: its
+// payload is a JavaScript script (input["code"]), not a shell command. Folding
+// it into shell would feed isBuildTool an empty command and give its results
+// shell-output error semantics in the translators — both wrong, and both
+// measured consumers of this classification.
 type loopToolClass int
 
 const (
@@ -49,6 +55,7 @@ const (
 	loopToolFileEdit
 	loopToolShell
 	loopToolReadOnly
+	loopToolCodeMode
 )
 
 func classifyLoopTool(name string) loopToolClass {
@@ -59,6 +66,8 @@ func classifyLoopTool(name string) loopToolClass {
 		return loopToolShell
 	case "read", "grep", "glob":
 		return loopToolReadOnly
+	case "execute":
+		return loopToolCodeMode
 	}
 	return loopToolOther
 }
@@ -140,6 +149,14 @@ func extractRecentToolCalls(messages []any, maxN int) []ToolCallEntry {
 					cmd = cmd[:120]
 				}
 				entry.Command = cmd
+			case loopToolCodeMode:
+				// The script is this call's command: hashing and signals read
+				// it from Command, bounded like the shell branch above.
+				code, _ := input["code"].(string)
+				if len(code) > 120 {
+					code = code[:120]
+				}
+				entry.Command = code
 			}
 
 			// Look ahead for the matching tool_result. A message carries the
@@ -175,7 +192,12 @@ func extractRecentToolCalls(messages []any, maxN int) []ToolCallEntry {
 // hashToolCall produces an FNV-64a hash over the tool name and its structurally relevant arguments.
 func hashToolCall(name string, input map[string]any) uint64 {
 	h := fnv.New64a()
-	h.Write([]byte(name))
+	// One hash across dialects: the step identity is the class, not the
+	// spelling the client sent (Edit vs edit must hash alike on the path).
+	// The shell branch keeps its workdir suffix, so Bash and shell with the
+	// same command still differ — the same command in another directory is
+	// another step, and so is another dialect's shell call.
+	h.Write([]byte(strings.ToLower(name)))
 	h.Write([]byte{0})
 
 	switch strings.ToLower(name) {
@@ -194,6 +216,30 @@ func hashToolCall(name string, input map[string]any) uint64 {
 		if wd, _ := input["workdir"].(string); wd != "" {
 			h.Write([]byte{0})
 			h.Write([]byte(wd))
+		}
+	case "execute":
+		// Identity is the script's tool-call shape — the ordered
+		// tools.<ns>.<tool> sequence the pattern recorder reduces a script
+		// to (codeModeToolSequence). The literals between the calls (paths,
+		// queries, numbers) change every iteration of a work loop; hashing
+		// them made every execute call unique and the identical-cycle
+		// detector blind to Code-Mode-only loops. A script without a
+		// tools.* call has no shape: fall back to its trimmed body.
+		code, _ := input["code"].(string)
+		if seq := codeModeToolSequence(code); seq != "" {
+			// Bounded like the fallback below: the sequence of a very large
+			// script stays O(n), and equality of long sequences survives on
+			// their shared prefix.
+			if len(seq) > 200 {
+				seq = seq[:200]
+			}
+			h.Write([]byte(seq))
+		} else {
+			trimmed := strings.TrimSpace(code)
+			if len(trimmed) > 200 {
+				trimmed = trimmed[:200]
+			}
+			h.Write([]byte(trimmed))
 		}
 	case "grep", "glob":
 		pattern, _ := input["pattern"].(string)

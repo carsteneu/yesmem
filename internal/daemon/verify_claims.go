@@ -11,6 +11,7 @@ import (
 
 	"github.com/carsteneu/yesmem/internal/storage"
 	"github.com/carsteneu/yesmem/internal/verify"
+	"github.com/carsteneu/yesmem/internal/verify/claimtypes"
 	"github.com/carsteneu/yesmem/internal/verify/engine"
 )
 
@@ -180,9 +181,9 @@ func verdictFor(context verifyContext, mode string, result verifyClaimsResult, r
 }
 
 // rpcVerifyBudget is the default budget of one direct call, used when the gate's
-// configuration names none. The call's budget is the only run budget left: the
-// gate itself runs nothing, so done_verify.budget is read here.
-const rpcVerifyBudget = 5 * time.Minute
+// configuration names none. It is the verifier's own default, so the library, the
+// CLI and the daemon cannot drift apart: one constant, one number.
+const rpcVerifyBudget = verify.DefaultBudget
 
 // acquireVerifySlot takes the single verification slot, waiting at most wait. A
 // zero wait reports whether the slot is free right now.
@@ -258,11 +259,19 @@ func (h *Handler) verifyClaimsRequest(params map[string]any) (verify.Request, st
 	if err != nil {
 		return verify.Request{}, "", err
 	}
-	if budget == 0 {
-		// The configured budget is the run budget of the one place a verification
-		// runs. Without this, done_verify.budget would be a knob nothing reads.
-		budget = h.doneVerifyBudget()
+	// The project's own file is read from the commit here, once, for the two facts
+	// it carries: the run budget it declares and the diff base a scope claim is
+	// judged from.
+	declared, _ := claimtypes.CommittedProfile(repo)
+	// Precedence: the caller's number, then the project's declaration, then the
+	// configured default — and the ceiling on all three. The ceiling applies to a
+	// caller that names a budget too: the machine decides how long a repository may
+	// hold the single verification slot, and a flag must not talk past that.
+	chosen := budget
+	if chosen == 0 {
+		chosen = declared.Budget
 	}
+	budget = verify.EffectiveBudget(chosen, h.doneVerifyBudget(), h.doneVerifyMaxBudget())
 	tmpDir := filepath.Join(h.dataDir, "tmp", "check")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return verify.Request{}, "", fmt.Errorf("cannot create %s: %w", tmpDir, err)
@@ -291,7 +300,9 @@ func (h *Handler) verifyClaimsRequest(params map[string]any) (verify.Request, st
 	profile := stringOr(params, "profile", "")
 	base := stringOr(params, "base", "")
 	if base == "" {
-		base = verifyMergeBase(repo)
+		// A project can name the revision its scope claims are judged from; the
+		// declaration is read from the commit, never from the report.
+		base = verifyMergeBase(repo, declared.DiffBase)
 	} else if profile == verify.ProfileYesloopDone {
 		// A diff-scope claim is only worth what its base is worth, and in the loop's
 		// rule set the party under judgement is the one that would choose it. The
@@ -306,6 +317,7 @@ func (h *Handler) verifyClaimsRequest(params map[string]any) (verify.Request, st
 		Report:        report,
 		Profile:       profile,
 		TmpDir:        tmpDir,
+		DataDir:       h.dataDir,
 		Budget:        budget,
 		Strict:        boolParam(params, "strict", false),
 		Policy:        policy,

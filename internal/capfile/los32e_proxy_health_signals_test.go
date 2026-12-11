@@ -147,8 +147,8 @@ func TestLos32eHealthCountsRealUpstreamRateLimitErrors(t *testing.T) {
 	if !strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("four real upstream 429 answers produced no CRITICAL alert (stderr=%q)", res.stderr)
 	}
-	if !strings.Contains(res.broadcast, "A4(0/4)") {
-		t.Errorf("broadcast = %s, want A4 with 4 rate-limit hits", res.broadcast)
+	if !strings.Contains(res.broadcast, "api 4 (0 overloaded/4 rate limited)") {
+		t.Errorf("broadcast = %s, want api 4 with 4 rate-limit hits", res.broadcast)
 	}
 }
 
@@ -181,7 +181,7 @@ func TestLos32eHealthCountsKeepaliveProviderErrors(t *testing.T) {
 	if !strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("six rate-limited keepalive pings produced no CRITICAL alert (stderr=%q)", res.stderr)
 	}
-	if !strings.Contains(res.broadcast, "A6(0/6)") {
+	if !strings.Contains(res.broadcast, "api 6 (0 overloaded/6 rate limited)") {
 		t.Errorf("broadcast = %s, want A6 with 6 rate-limit hits", res.broadcast)
 	}
 }
@@ -193,8 +193,8 @@ func TestLos32eHealthCountsForkProviderErrors(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.broadcast, "N11") {
-		t.Errorf("broadcast = %q, want N11: eleven refused fork connections", res.broadcast)
+	if !strings.Contains(res.broadcast, "conn-err 11") {
+		t.Errorf("broadcast = %q, want conn-err 11: eleven refused fork connections", res.broadcast)
 	}
 	if !strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("eleven refused connections produced no CRITICAL alert (stderr=%q)", res.stderr)
@@ -209,8 +209,8 @@ func TestLos32eHealthCountsRestartLines(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLines, "")
 
-	if !strings.Contains(res.broadcast, "R6") {
-		t.Errorf("broadcast = %q, want R6: six real restarts", res.broadcast)
+	if !strings.Contains(res.broadcast, "restarts 6") {
+		t.Errorf("broadcast = %q, want restarts 6: six real restarts", res.broadcast)
 	}
 	if !strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("six restarts produced no CRITICAL alert (stderr=%q)", res.stderr)
@@ -253,11 +253,11 @@ func TestLos32eHealthCountsTransportFailures(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/0)") {
-		t.Errorf("stored report = %s, want the transport failure counted in A", res.stored)
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want the transport failure counted as an api error", res.stored)
 	}
-	if !strings.Contains(res.stored, "N1") {
-		t.Errorf("stored report = %s, want the refused connection counted in N", res.stored)
+	if !strings.Contains(res.stored, "conn-err 1,") {
+		t.Errorf("stored report = %s, want the refused connection counted in conn-err", res.stored)
 	}
 }
 
@@ -268,8 +268,8 @@ func TestLos32eHealthIgnoresProseThatNamesAnUpstreamError(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A0(0/0)") {
-		t.Errorf("stored report = %s, want A0(0/0): no API error from prose", res.stored)
+	if !strings.Contains(res.stored, "api 0 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 0 (0 overloaded/0 rate limited): no API error from prose", res.stored)
 	}
 	if res.broadcast != "" {
 		t.Errorf("the handler alerted on prose:\n%s", res.broadcast)
@@ -309,8 +309,8 @@ func TestLos32eHealthIgnoresStatusDigitsInsideAThreadID(t *testing.T) {
 	if strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("the handler went critical on a thread id containing 529:\n%s", res.broadcast)
 	}
-	if !strings.Contains(res.stored, "A1(0/0)") {
-		t.Errorf("stored report = %s, want A1(0/0): one error, no overload, no rate limit", res.stored)
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 1 (0 overloaded/0 rate limited): one error, no overload, no rate limit", res.stored)
 	}
 }
 
@@ -330,8 +330,8 @@ func TestLos32eHealthCountsDaemonTimeouts(t *testing.T) {
 
 		res := los32eRunBash(t, proxyLog, "")
 
-		if !strings.Contains(res.stored, "T4") {
-			t.Errorf("%s: stored report = %s, want T4: four daemon timeouts", name, res.stored)
+		if !strings.Contains(res.stored, "daemon-timeouts 4") {
+			t.Errorf("%s: stored report = %s, want daemon-timeouts 4: four daemon timeouts", name, res.stored)
 		}
 		if !strings.Contains(res.stored, `"status":"degraded"`) {
 			t.Errorf("%s: stored report = %s, want degraded after four daemon timeouts", name, res.stored)
@@ -347,8 +347,8 @@ func TestLos32eHealthCountsOnlySuccessfulPings(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "K1(0)") {
-		t.Errorf("stored report = %s, want K1(0): one successful ping, one failed attempt", res.stored)
+	if !strings.Contains(res.stored, "pings 1 (0 over 1k)") {
+		t.Errorf("stored report = %s, want pings 1 (0 over 1k): one successful ping, one failed attempt", res.stored)
 	}
 }
 
@@ -359,8 +359,8 @@ func TestLos32eHealthCountsProviderAuthFailures(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.broadcast, "D1") {
-		t.Errorf("broadcast = %q, want D1: one auth failure", res.broadcast)
+	if !strings.Contains(res.broadcast, "stream-err 1,") {
+		t.Errorf("broadcast = %q, want stream-err 1: one auth failure", res.broadcast)
 	}
 	if !strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("an invalid api key produced no CRITICAL alert (stderr=%q)", res.stderr)
@@ -375,11 +375,11 @@ func TestLos32eHealthSeparatesUpstreamFromDaemonTimeouts(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A4(0/0)") {
-		t.Errorf("stored report = %s, want A4: four upstream failures", res.stored)
+	if !strings.Contains(res.stored, "api 4 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 4: four upstream failures", res.stored)
 	}
-	if !strings.Contains(res.stored, "T0") {
-		t.Errorf("stored report = %s, want T0: they are not daemon timeouts", res.stored)
+	if !strings.Contains(res.stored, "daemon-timeouts 0") {
+		t.Errorf("stored report = %s, want daemon-timeouts 0: they are not daemon timeouts", res.stored)
 	}
 }
 
@@ -395,11 +395,11 @@ func TestLos32eHealthIgnoresFrameWordsInsideAForkPreview(t *testing.T) {
 	if strings.Contains(res.broadcast, "[CRITICAL]") {
 		t.Errorf("the handler went critical on model text quoted into a fork preview:\n%s", res.broadcast)
 	}
-	if !strings.Contains(res.stored, "A0(0/0)") {
-		t.Errorf("stored report = %s, want A0(0/0): a preview is not an API error", res.stored)
+	if !strings.Contains(res.stored, "api 0 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 0 (0 overloaded/0 rate limited): a preview is not an API error", res.stored)
 	}
-	if !strings.Contains(res.stored, "F4") {
-		t.Errorf("stored report = %s, want F4: the four fork diagnostics still count as fork activity", res.stored)
+	if !strings.Contains(res.stored, "forks 4,") {
+		t.Errorf("stored report = %s, want forks 4: the four fork diagnostics still count as fork activity", res.stored)
 	}
 }
 
@@ -418,7 +418,7 @@ func TestLos32eHealthCountsFailedScheduledRuns(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, daemonLog.String())
 
-	if !strings.Contains(res.broadcast, "SF1") {
+	if !strings.Contains(res.broadcast, "sched-fail 1") {
 		t.Errorf("a real scheduler failure was not counted (broadcast=%q stderr=%q)", res.broadcast, res.stderr)
 	}
 	if !strings.Contains(res.stored, `"status":"degraded"`) {

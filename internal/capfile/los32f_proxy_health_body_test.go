@@ -15,10 +15,10 @@ func TestLos32fHealthIgnoresCounterVocabularyInUpstreamBody(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/0) F0 K0(0) R0 SF0") {
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited), forks 0, pings 0 (0 over 1k), restarts 0, sched-fail 0") {
 		t.Errorf("the body moved the counters, stored report = %s", res.stored)
 	}
-	if !strings.Contains(res.stored, "C0/0") {
+	if !strings.Contains(res.stored, "cache 0/0") {
 		t.Errorf("the body forged a cache window, stored report = %s", res.stored)
 	}
 }
@@ -32,10 +32,10 @@ func TestLos32fHealthIgnoresCounterVocabularyInThreadID(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/0) F0 K0(0) R0 SF0") {
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited), forks 0, pings 0 (0 over 1k), restarts 0, sched-fail 0") {
 		t.Errorf("the thread id moved the counters, stored report = %s", res.stored)
 	}
-	if !strings.Contains(res.stored, "C0/0") {
+	if !strings.Contains(res.stored, "cache 0/0") {
 		t.Errorf("the thread id forged a cache window, stored report = %s", res.stored)
 	}
 }
@@ -48,8 +48,8 @@ func TestLos32fHealthReadsTheRealStatusAfterAForgedOne(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/0)") {
-		t.Errorf("stored report = %s, want A1(0/0): the real header says 400", res.stored)
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/0 rate limited)") {
+		t.Errorf("stored report = %s, want api 1 (0 overloaded/0 rate limited): the real header says 400", res.stored)
 	}
 }
 
@@ -60,7 +60,7 @@ func TestLos32fHealthStillCountsTheStatusHeader(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(0/1)") {
-		t.Errorf("stored report = %s, want A1(0/1): one error, one rate limit", res.stored)
+	if !strings.Contains(res.stored, "api 1 (0 overloaded/1 rate limited)") {
+		t.Errorf("stored report = %s, want api 1 (0 overloaded/1 rate limited): one error, one rate limit", res.stored)
 	}
 }

@@ -70,7 +70,7 @@ func TestLos35cWriteCapToDiskRepairsTheModeOnTheSkipPath(t *testing.T) {
 		Tested:  true,
 		Scope:   "user",
 	}
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("write cap to disk: %v", err)
 	}
 	path := filepath.Join(dir, "los35c_mode", "CAP.md")
@@ -78,7 +78,7 @@ func TestLos35cWriteCapToDiskRepairsTheModeOnTheSkipPath(t *testing.T) {
 		t.Fatalf("chmod: %v", err)
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("second write: %v", err)
 	}
 

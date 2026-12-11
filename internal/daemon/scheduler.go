@@ -32,8 +32,12 @@ type ScheduledJob struct {
 	IntervalSeconds int            `json:"interval_seconds,omitempty"`
 	Model           string         `json:"model,omitempty"`
 	Backend         string         `json:"backend,omitempty"`
-	LastRun         time.Time      `json:"last_run,omitempty"`
-	NextRun         time.Time      `json:"next_run,omitempty"`
+	// Section ties the job to the agents it spawns: they carry the same value,
+	// and only the pair lets a restart decide whether an orphan still has a
+	// schedule behind it.
+	Section string    `json:"section,omitempty"`
+	LastRun time.Time `json:"last_run,omitempty"`
+	NextRun time.Time `json:"next_run,omitempty"`
 }
 
 type JobExecutor func(job ScheduledJob)
@@ -84,6 +88,12 @@ func (s *Scheduler) AddJob(job ScheduledJob) error {
 	s.jobs[job.ID] = &job
 	if err == nil {
 		s.crons[job.ID] = c
+	}
+	// A restart rebuilds this map from nothing: without the seed every job is
+	// due at the first tick, and the catch-up run becomes the new reference
+	// point, shifting the schedule by a full interval on every restart.
+	if !job.LastRun.IsZero() {
+		s.lastFire[job.ID] = job.LastRun
 	}
 	return nil
 }

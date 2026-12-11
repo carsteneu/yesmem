@@ -208,3 +208,14 @@ func TestTheGeneratedPolicyExplainsTheProjectNumbering(t *testing.T) {
 		}
 	}
 }
+
+// A project can block one of its own shell commands, and the file a project
+// receives is where that syntax has to be written down.
+func TestProjectRulesTemplateDocumentsTheShellBlock(t *testing.T) {
+	body := renderProjectRulesmd([]string{"go"})
+	for _, want := range []string{"shell-block:", "Bash or REPL"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the project rules template does not mention %q", want)
+		}
+	}
+}

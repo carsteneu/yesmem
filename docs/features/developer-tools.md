@@ -67,9 +67,9 @@ YesMem hooks into Claude Code at multiple event points.
 
 ### Knowledge-Aware PreToolUse Check (`hook-check`)
 
-The core of YesMem's proactive knowledge injection. Fires on every Bash, Edit, and Write tool call and does two things: it suggests the code-navigation tools when a shell command targets an indexed file, and it injects relevant gotchas **before** the action happens.
+The core of YesMem's proactive knowledge injection. The matcher is `.*`, so the hook sees every tool call; it works `Bash`, `REPL` (each `sh()` body), `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and the dialog tools, and lets everything else pass untouched. It does two things: it suggests the code-navigation tools when a shell command targets an indexed file, and it injects relevant gotchas **before** the action happens.
 
-The recognised navigation commands are `grep`, `egrep`, `fgrep`, `rg`, `sed`, `awk`, `cat`, `head`, `tail`. `find` is **not** in that set, so directory-tree searches get no code-nav hint.
+The recognised navigation commands are `grep`, `egrep`, `fgrep`, `rg`, `sed`, `awk`, `cat`, `head`, `tail` and `find`. `grep` and `find` may also name a directory; the index query answers for it. Both layers — the Claude Code hook and the opencode plugin — carry the same list.
 
 #### How matching works
 
@@ -88,7 +88,7 @@ The recognised navigation commands are `grep`, `egrep`, `fgrep`, `rg`, `sed`, `a
 |-----------|----------|-----------|
 | Gotcha matched, `fail_count < 5` | Warning via `additionalContext` — Claude sees it, can proceed | 0 |
 | Gotcha matched, `fail_count ≥ 5`, match score ≥ 4, `source=hook_auto_learned` | **Hard block** — tool call prevented entirely | 2 |
-| Edit/Write to protected file (`yesmem-ops.md`) | **Hard block** — must fix source learning instead | 2 |
+| Edit/Write to protected file (`yesmem-ops.md`, the installation's `.claude/settings.json`) | **Hard block** — must fix the source learning instead; a surgical `Edit` on `settings.json` only warns | 2 |
 
 The score requirement (`blockMinScore = 4`) is easy to miss: a gotcha with high `fail_count` but a weak match to the current command only warns. Imported rows (`origin_tool = import`) are excluded from blocking, because their counters were observed in another installation.
 
@@ -132,7 +132,8 @@ YesMem detects repeating tool-use patterns across conversation turns and suggest
 **How it works:**
 - Each turn's tool sequence is hashed into a compact signature and stored per thread in the **`thread_sequences`** table (`turn_hashes` JSON per thread), not in one row per turn
 - Recurring **sub-sequences** are found by comparing hash lists across turns (`GetWorkflowSuggestions`, minimum count 3)
-- The proxy asks the daemon for a ready suggestion (`get_repl_pattern_suggestion`, threshold default 3) and, if one exists, posts it as a growth-path hint. The suggestion text points at the matching capability with `cap_search(name=...)` and `cap_collect` — it does not tell the agent to `save_cap()` something new
+- The proxy asks the daemon for a ready suggestion (`get_repl_pattern_suggestion`, threshold default 3) and, if one exists, posts it as a growth-path hint. Two answers exist: a shape an active cap covers points at that capability with `cap_search(name=...)` (Claude Code only — the REPL can call a cap function directly), and a shape no cap covers proposes building one with `save_cap(...)`, in a shell wording for the REPL and a Code-Mode wording (`tools.yesmem.save_cap`) for opencode
+- Recording covers every dialect the clients send, not only the REPL: the native shell tool (`Bash`, `bash`, `shell`) contributes its command as the shape, and an opencode Code-Mode script contributes its `tools.<ns>.<tool>` call sequence plus its `sh(...)` literals. The hint is anchored on the request's working directory, the same key the recorder writes
 - `record_repl_pattern` tracks a shape; the daemon also stores which active cap covers it (`matched_cap`, recognised from a `cap_<name>__<table>` reference in the command)
 - The RPC response carries both a `pattern` and a `workflow` block. Only `pattern` reaches the rendered hint; the `workflow` variant is returned but never formatted into a suggestion
 - Users can dismiss suggestions via `dismiss_repl_pattern(project, shape_hash)`. After 3 dismissals the pattern is permanently suppressed and never suggested again. There is no separate `patternBudget`
@@ -192,7 +193,7 @@ The `rule_guard` hook is the plugin's most iterated component (~30 commits just 
 
 #### How it works
 
-1. **The daemon loads the rules** — `guard.LoadRules` reads `RULES.md` from the call's `cwd` (falling back to the installation's copy), and `guard.PromptRules` keeps the lines matching `^\d+\.\s` and appends the `## Decision Policy` and `## Skill Catalog` sections. The plugin sends no rules and caches no rules; a `RULES.md` edited mid-session is read on the next call, and the daemon's 5 s answer cache is keyed on the resulting text.
+1. **The daemon loads the rules** — `guard.LoadRules(dataDir, cwd)` uses a complete project `RULES.md` when one is there; otherwise it composes the installed standard set with the deviations from `PROJECT_RULES.md` inside a delimited `## Project Rules` block. `guard.PromptRules` then sends the numbered catalogue, the `## Decision Policy` as its own binding block, the project block and the `## Skill Catalog`; a file without numbered lines is passed through unchanged instead of becoming an empty catalogue. The plugin sends no rules and caches no rules; the daemon's 5 s answer cache is keyed on the resulting prompt text.
 
 2. **Evaluation** — On every `tool.execute.before` event the adapter sends tool name, tool input, cwd, session id, the recent conversation and a purpose (`guard`) to `guard_check`. The daemon's core resolves the model (see `docs/features/guard.md`), asks it non-streaming, and returns `BLOCK`, `SUGGEST`, `PASS` or `UNAVAILABLE`. The adapter keeps a 5 s event cache so an identical call is not sent twice.
 
@@ -235,7 +236,39 @@ The plugin does not resolve a key. `guardmodel.Resolve` in the daemon does, and 
 
 ---
 
+### 10d. tools advisor — is there a better tool for this?
+
+The second adapter in the plugin, `tools_guard.ts`, answers a different question than the rule guard: not "is this allowed" but "does this call reach the goal as directly as the catalogue would". It asks the daemon (`guard_check`, `purpose: "tools"`) and renders the answer as advice.
+
+**When it asks.** Every tool call except `todowrite`, `skill` and the code-mode `execute` wrapper. The collision groups that used to gate the question (`memory-read`, `caps`, `plan`, `code`, `code-proxy`) are a tie-breaker for the per-turn budget now, not a filter: a wrong tool is not always a collision, and a `webfetch` where `docs_search` belongs never collided with anything.
+
+**What it sends.** Five parts, in a fixed order, so the model reads the call last — it is the question:
+
+```
+INDEXED PROJECTS (the code tools answer only inside these roots):
+CAPABILITIES (name — description; run through execute_cap):
+CONTEXT (recent conversation):
+ACTIVE PLAN:
+PROPOSED CALL:
+```
+
+`INDEXED PROJECTS` is the store's `project_scan` roots, read by the daemon on every tools question. It bounds the advice: a code tool is only an option for a path inside one of those roots, and for a path outside them the advisor says nothing. Without that bound it recommended yesmem code tools for a file in the opencode fork, which is not indexed — following the advice found nothing (2026-11-19).
+
+The arguments the advisor sees are the tool's own: keys starting with `_` are dropped first. The MCP proxy injects its bookkeeping (`_cwd`, `_session_id`, `_source_agent`, `_caller_pid`) into every yesmem call, and a suggestion that copied them back could not run.
+
+`CONTEXT` carries the **whole** user message — the last turn a human actually wrote — and up to six assistant lines of 500 characters each. A message injected by an agent, the daemon or the channel (a `send_to` report, a broadcast, a `[DONE]` payload, a directive) arrives with the role `user` too, but it is labelled `Agent message` and never becomes the requirement: read as one, it produced "the user never asked" for work that had been approved two turns above it (2026-11-30). When no human turn is in the captured window, the context says so instead of leaving the slot empty, because an empty requirement reads as "nobody asked". The requirement is never shortened; when the budget is tight, assistant lines fall off first. The budget is 10000 characters on both sides — the adapter's `MAX_TOOLS_CONTEXT_CHARS` and the core's `maxContextChars` must be equal, and `TestContextBudgetMatchesTheAdapter` fails on drift. The plan is read from the plan store by the thread id (`opencode:<session>`), which is why the adapter sends both ids.
+
+**What it answers.** `SUGGEST` when a named tool of the catalogue would serve the intent better, `PASS` otherwise. A suggestion must be a call the tool accepts: `validateSuggest` reads the call form, looks the tool up in the generated parameter contract (`internal/guard/tools_doc_gen.go`, rendered from the MCP registry) and rejects an invented tool. A call whose parameter names are wrong or incomplete is **repaired** rather than dropped — the registry's parameters stay, a missing required one gets a placeholder of its schema type (`"…"`, or `0` for a number), the model's reason survives, and the hint names what it corrected, because a silently dropped argument is a differently behaving call. This check exists for a recorded defect: the advisor recommended `get_agent({agent_id})` against a required `to` (2026-11-24). A dropped suggestion reaches the daemon log as `[tools-guard]`, never the agent. Advice is rendered as `Tip: …`; a `BLOCK` verdict — the advisor's strongest one, for a call that reads the wrong data source — renders as `MANDATORY - ATTENTION - PLEASE NOTE: …`. Nothing on this path can refuse a call, and a hint that reads like a refusal teaches the agent to skim the hints (2026-11-30). `BLOCK` is **not** a refusal here: a refused shell call takes the session's ability to recover with it, and the rule guard owns refusals — it has the gates that make one enforceable.
+
+**Where the hint lands.** On `tool.execute.after`, at most one hint per turn, never on an inner code-mode result (that value is the agent's own JavaScript return value). A failed call re-opens the question once per turn.
+
+**Cost.** Every judged call is one model round trip and logs its duration (`opencode-yesmem-v2` debug log: `<decision> <ms>`), so the synchronous-versus-batched question is answered from measurements rather than from a guess.
+
+---
+
 ## 4. Code Intelligence
+
+
 
 YesMem includes a language-agnostic code intelligence system that scans, indexes, and exposes codebase structure through MCP tools and proxy-injected context.
 
@@ -244,7 +277,7 @@ YesMem includes a language-agnostic code intelligence system that scans, indexes
 The system consists of three layers:
 
 1. **Scanner** — CBM CLI (`codebase-memory-mcp`), an external binary that parses source files using TreeSitter grammars. Extracts functions, types, methods, imports, call edges. Auto-downloaded during `yesmem setup` if not present. Its index lives outside yesmem at `~/.cache/codebase-memory-mcp/<project>.db`
-2. **Scan cache** — yesmem's own SQLite tables `project_scan` (the scan JSON plus a git-head and CBM-mtime fingerprint) and `project_scan_files` (per-path membership, so "is this file indexed?" is one indexed lookup). The cache key is the **repository root path**: a linked worktree resolves to its main repository, so one repository has one cache row whichever worktree is scanned
+2. **Scan cache** — yesmem's own SQLite tables `project_scan` (the scan JSON plus a git-head and CBM-mtime fingerprint) and `project_scan_files` (per-path membership, so "is this file indexed?" is one indexed lookup). The cache key is the **checkout** (`ScanCacheKey` = `CheckoutRoot` of the resolved scan root): a linked worktree keeps its own root path and therefore its own cache row, so one repository has as many cache rows as it has checkouts
 3. **MCP Tools** — Eight tools expose the graph to Claude Code sessions.
 
 ### 18.2 Scanning
@@ -276,13 +309,9 @@ These tools are designed to replace raw shell navigation (`grep`, `find`, `cat`)
 
 ### 18.4 Code Map Injection
 
-The proxy generates a Code Map summary and injects it as a separate turn pair at session start (a `<system-reminder>` user turn plus the fixed acknowledgement "Understood. I've read the code map."), right after the briefing pair. The Code Map actually renders:
+The proxy generates a Code Map summary and injects it as a separate turn pair at session start (a `<system-reminder>` user turn plus the fixed acknowledgement "Understood. I've read the code map."), right after the briefing pair. What the Code Map renders depends on the tier: `tiny` shows whole file contents, `small` and `medium` show signatures per directory, `large` shows a table of the ten busiest packages (file count, description, gotcha count) sorted by seven-day activity. `medium` and `large` append a `### Code Health` block with test coverage and a `### Entry Points` block; TODO/FIXME counts live only on the wiki's `health.md` page.
 
-- **Package table** — all packages with file count, description, and gotcha count
-- **Entry points** — files with `main()` or standalone execution capability
-- **Code health** — test coverage ratio, TODO/FIXME counts
-
-Three further blocks exist in `render.go` but are never called, so they never reach the output: `renderKeyFiles`, `renderChangeCoupling` and `renderActiveZones` (the scan result does not even carry the data they render). Treat "Key Files", "Change coupling" and "Active Zones" as planned, not shipped.
+Three further blocks exist in `render.go` but are never called: `renderKeyFiles`, `renderChangeCoupling` and `renderActiveZones`. The scan result does carry their data by now (`KeyFiles`, `ChangeCoupling`, `ActiveZones`, and `renderLarge` already sorts the package table by `ActiveZones`), so what is missing is the rendering call, not the material. Treat "Key Files", "Change coupling" and "Active Zones" as planned, not shipped.
 
 The Code Map is injected as its own turn pair, separate from the briefing, so it doesn't compete for the system prompt cache breakpoint.
 
@@ -325,17 +354,14 @@ For Claude Code sessions (which don't run the opencode plugin), the older `hook-
 
 **Impact:**
 
-- The code graph tracks which sessions touched which files (`yesmem_related_to_file`)
+- The code graph links files to the learnings and sessions that touched them (`related_to_file`)
 - CBM scanner re-parses only when the git working tree changes (cached `CodeGraph`)
 
 ### 18.6 Worktree Awareness
 
-Two different keys are in play, and they do not agree:
+Two keys, one rule: both name the **checkout**. The scan cache (`project_scan` / `project_scan_files`) and the CBM index file use the same resolved root — `ScanCacheKey` is `CheckoutRoot` of the scan root, and `cbmProjectName` hashes that same root. A linked worktree therefore has its own cache row *and* its own CBM index; a submodule is a checkout of its own for the same reason (its gitdata sits in `.git/modules`, and folding it into the superproject would let one scan overwrite the other's file list). Only a scan of a subdirectory is refused as a partial index.
 
-- **Scan cache (`project_scan` / `project_scan_files`)** is keyed by the **repository root path**. `ScanCacheKey` walks up to the directory holding `.git` and then resolves a linked worktree to its main repository, so every worktree of one repo shares one cache row. A submodule stays separate (its gitdata sits in `.git/modules`, and folding it into the superproject would let one scan overwrite the other's file list)
-- **CBM index file** is keyed by the **scan directory**: `cbmProjectName` takes the resolved scan root and replaces `/` with `-`, producing `~/.cache/codebase-memory-mcp/<path-with-dashes>.db`. A worktree therefore gets its own CBM index file
-
-Practical consequence: the cached file list is shared, the CBM symbol index is not. Scanning inside a worktree does not refresh the CBM index the main checkout reads, even though both write the same cache row.
+Practical consequence: a worktree's symbols are its own, and a scan inside it does not overwrite what the main checkout reads.
 
 ### 18.7 Wiki Export — Rendered Knowledge Base
 
@@ -395,12 +421,12 @@ The command is `yesmem wiki-render`. `wiki_export` is **not** a bundled cap in t
 
 ## RULES.md — Policy Engine
 
-A declarative rule file with 30+ rules and a skill catalog. Rules are evaluated against write, edit and patch calls before execution; every other tool can at most receive a suggestion.
+A declarative rule file with 30+ rules and a skill catalog. `write`, `edit` and `patch` can be blocked unconditionally; `Bash`/`REPL` are blocked when the violation cites a rule the Decision Policy classes as objectively detectable (1, 2, 25, 32), and a project may refuse a command outright with `shell-block: <regex>` (rule ≥ 1000, answered before any model call). Everything else can at most receive a suggestion.
 
 **Architecture:**
 - `RULES.md` — Rule definitions with activation triggers (tool names, patterns, contexts)
 - **Skill Catalog** — 20 entries in the current `RULES.md`, each with `id`, `skill`, `priority`, `triggers` and `rule`. The section is handed to the model as text, not parsed
-- **Which calls are evaluated** — `write`, `edit`, `patch` can be blocked; everything else is suggest-only. `skill`, `subagent` and `todowrite` are skipped entirely, and so are documentation-targeted calls (`.md`/`.txt`/`.rst`/`.pdf`). Not every tool call is evaluated.
+- **Which calls are evaluated** — `write`, `edit`, `patch` can be blocked; `Bash`/`REPL` when the citation is a Decision-Policy rule (1, 2, 25, 32) or a project `shell-block` matches; everything else is suggest-only. `skill`, `subagent` and `todowrite` are skipped entirely, and so are documentation-targeted calls (`.md`/`.txt`/`.rst`/`.pdf`). Not every tool call is evaluated.
 
 **Key rules:**
 - **Memory-first:** `hybrid_search()` mandatory before answering questions about past work

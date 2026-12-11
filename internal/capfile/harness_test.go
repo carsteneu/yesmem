@@ -7,6 +7,7 @@ package capfile
 import (
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,24 @@ func writeStub(t *testing.T, path, body string) {
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatalf("write stub %s: %v", path, err)
 	}
+}
+
+// envWithoutNodePreload returns this process's environment minus NODE_OPTIONS.
+//
+// The machine that runs these tests preloads ~/.claude/yesmem/injector.js through
+// NODE_OPTIONS; inside a sandbox with a masked home that file does not exist and
+// node exits before the cap body runs, which turned a passing fixture red for
+// environmental reasons alone. The bodies under test need no preload.
+func envWithoutNodePreload() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "NODE_OPTIONS=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // bundledScript reads a bundled cap from disk and returns one script body. The

@@ -24,6 +24,7 @@ type ScheduledJobRow struct {
 	IntervalSeconds int       `json:"interval_seconds"`
 	Model           string    `json:"model"`
 	Backend         string    `json:"backend"`
+	Section         string    `json:"section"`
 	LastRun         time.Time `json:"last_run,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
@@ -43,8 +44,8 @@ func (s *Store) SaveScheduledJob(job ScheduledJobRow) error {
 		lastRun = job.LastRun.UTC().Format(time.RFC3339)
 	}
 	_, err := s.db.Exec(
-		`INSERT OR REPLACE INTO scheduled_jobs (id, name, cron, prompt, enabled, recurring, mode, cap_name, script_name, project, auto_correct, allowed_ports, allowed_hosts, sandbox, interval_seconds, model, backend, last_run, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		job.ID, job.Name, job.Cron, job.Prompt, job.Enabled, job.Recurring, mode, job.CapName, job.ScriptName, job.Project, job.AutoCorrect, job.AllowedPorts, job.AllowedHosts, job.Sandbox, job.IntervalSeconds, job.Model, job.Backend, lastRun, job.CreatedAt,
+		`INSERT OR REPLACE INTO scheduled_jobs (id, name, cron, prompt, enabled, recurring, mode, cap_name, script_name, project, auto_correct, allowed_ports, allowed_hosts, sandbox, interval_seconds, model, backend, section, last_run, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.ID, job.Name, job.Cron, job.Prompt, job.Enabled, job.Recurring, mode, job.CapName, job.ScriptName, job.Project, job.AutoCorrect, job.AllowedPorts, job.AllowedHosts, job.Sandbox, job.IntervalSeconds, job.Model, job.Backend, job.Section, lastRun, job.CreatedAt,
 	)
 	return err
 }
@@ -75,7 +76,7 @@ func (s *Store) DeleteScheduledJob(id string) error {
 }
 
 func (s *Store) ListScheduledJobs() ([]ScheduledJobRow, error) {
-	rows, err := s.db.Query(`SELECT id, name, cron, prompt, enabled, COALESCE(recurring, 1), COALESCE(mode, 'agent'), COALESCE(cap_name, ''), COALESCE(script_name, ''), COALESCE(project, ''), COALESCE(auto_correct, 1), COALESCE(allowed_ports, '80,443'), COALESCE(allowed_hosts, ''), COALESCE(sandbox, 'standard'), COALESCE(interval_seconds, 0), COALESCE(model, ''), COALESCE(backend, ''), COALESCE(last_run, ''), created_at FROM scheduled_jobs ORDER BY name`)
+	rows, err := s.db.Query(`SELECT id, name, cron, prompt, enabled, COALESCE(recurring, 1), COALESCE(mode, 'agent'), COALESCE(cap_name, ''), COALESCE(script_name, ''), COALESCE(project, ''), COALESCE(auto_correct, 1), COALESCE(allowed_ports, '80,443'), COALESCE(allowed_hosts, ''), COALESCE(sandbox, 'standard'), COALESCE(interval_seconds, 0), COALESCE(model, ''), COALESCE(backend, ''), COALESCE(section, ''), COALESCE(last_run, ''), created_at FROM scheduled_jobs ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +86,7 @@ func (s *Store) ListScheduledJobs() ([]ScheduledJobRow, error) {
 		var j ScheduledJobRow
 		var lastRun string
 		var autoCorrect int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Cron, &j.Prompt, &j.Enabled, &j.Recurring, &j.Mode, &j.CapName, &j.ScriptName, &j.Project, &autoCorrect, &j.AllowedPorts, &j.AllowedHosts, &j.Sandbox, &j.IntervalSeconds, &j.Model, &j.Backend, &lastRun, &j.CreatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.Name, &j.Cron, &j.Prompt, &j.Enabled, &j.Recurring, &j.Mode, &j.CapName, &j.ScriptName, &j.Project, &autoCorrect, &j.AllowedPorts, &j.AllowedHosts, &j.Sandbox, &j.IntervalSeconds, &j.Model, &j.Backend, &j.Section, &lastRun, &j.CreatedAt); err != nil {
 			continue
 		}
 		if lastRun != "" {

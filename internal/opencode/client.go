@@ -336,7 +336,13 @@ type AssistantMessage struct {
 	Type    string        `json:"type"`
 	Finish  string        `json:"finish"`
 	Content []MessagePart `json:"content"`
-	Time    struct {
+	// Error is set when the turn settled as failed. Type "aborted" is how an
+	// interrupt settles the turn it stopped (packages/core/src/session/runner/step.ts:67,280).
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+	Time struct {
 		Created   int64 `json:"created"`
 		Completed int64 `json:"completed"`
 	} `json:"time"`
@@ -378,6 +384,10 @@ const assistantMessagePage = 50
 type SessionActivity struct {
 	// Since counts assistant turns completed at or after the cutoff.
 	Since int
+	// Aborted counts the turns among Since that settled as aborted — an
+	// interrupt's own aftermath. A caller that just interrupted the session
+	// must subtract them: they are the stop working, not work that continued.
+	Aborted int
 	// Working reports work in progress the turns themselves prove: the newest
 	// turn is still open (the model is writing), it carries a tool that is still
 	// running, or it moved a command into a background job that has not
@@ -441,6 +451,9 @@ func (c *Client) AssistantActivitySince(ctx context.Context, sessionID string, s
 		}
 		if m.Time.Completed >= cutoff && !StampInFuture(m.Time.Completed, now) {
 			act.Since++
+			if m.Error != nil && m.Error.Type == "aborted" {
+				act.Aborted++
+			}
 		}
 		// A settled turn still works while one of its tools runs — the shape the
 		// daemon's broken-toolcall guard reads the same way.
@@ -597,6 +610,78 @@ func (c *Client) PromptUserTurn(ctx context.Context, sessionID, text string, opt
 		return "", err
 	}
 	return out.Data.ID, nil
+}
+
+// validSessionID reports whether id is a session id the daemon may put into a
+// URL path. The service creates "ses_" plus 26 alphanumerics
+// (packages/schema/src/identifier.ts), but the id also arrives from agent rows
+// that a caller can bind, so this refuses everything a path segment cannot
+// safely carry: url.PathEscape leaves "." unreserved, and an id like ".." would
+// move the request to another route instead of the session.
+func validSessionID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// InterruptSession asks the service to stop the session's active execution
+// (operation session.interrupt) and returns the service's own answer: true when
+// an execution was interrupted, false when the session was idle. An idle answer
+// is success, not a failure.
+//
+// resume is deliberately not sent. The service reads it as "re-promote steering
+// input and wake the session again after the interruption"
+// (packages/core/src/session/execution.ts:188-201), which is the opposite of a
+// stop.
+//
+// The interrupt is per session; the service does not walk the session tree
+// (packages/core/src/tool/plugin/session-interrupt.ts:28-35 lists the children
+// itself). A caller that wants the subagents of a session stopped asks for them
+// with ChildSessions.
+func (c *Client) InterruptSession(ctx context.Context, sessionID string) (bool, error) {
+	if !validSessionID(sessionID) {
+		return false, fmt.Errorf("session id %q is not a plain session id", sessionID)
+	}
+	var out struct {
+		// A pointer so a missing field is told apart from a deliberate false.
+		Interrupted *bool `json:"interrupted"`
+	}
+	if err := c.post(ctx, "/api/session/"+url.PathEscape(sessionID)+"/interrupt", nil, &out); err != nil {
+		return false, err
+	}
+	if out.Interrupted == nil {
+		return false, fmt.Errorf("interrupt %s: response has no interrupted field", sessionID)
+	}
+	return *out.Interrupted, nil
+}
+
+// ChildSessions returns the sessions whose parent is parentID — the task()
+// subagents of a session. The filter is the service's own (Session.ListFilter,
+// parentID), so it does not depend on a client-side walk of the whole list.
+func (c *Client) ChildSessions(ctx context.Context, parentID string, limit int) ([]Session, error) {
+	if !validSessionID(parentID) {
+		return nil, fmt.Errorf("parent session id %q is not a plain session id", parentID)
+	}
+	q := url.Values{}
+	q.Set("parentID", parentID)
+	if limit > 0 {
+		q.Set("limit", fmt.Sprint(limit))
+	}
+	var out struct {
+		Data []Session `json:"data"`
+	}
+	if err := c.get(ctx, "/api/session", q, &out); err != nil {
+		return nil, err
+	}
+	return out.Data, nil
 }
 
 // rootSessionScanLimit bounds how many sessions of a directory are inspected

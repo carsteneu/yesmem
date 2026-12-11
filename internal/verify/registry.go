@@ -87,6 +87,7 @@ func nulField(claim Claim) (string, bool) {
 		{"branch", claim.Branch},
 		{"merge", claim.Merge},
 		{"deploy", claim.Deploy},
+		{"push", claim.Push},
 		{"command", claim.Command},
 		{"token", claim.Token},
 		{"path", claim.Path},

@@ -32,8 +32,8 @@ The proxy parses Anthropic rate-limit headers from every API response:
 - **`ParseRateLimitHeaders`** extracts `anthropic-ratelimit-requests-*` and `anthropic-ratelimit-tokens-*` headers into a `RateLimitInfo` struct
 - **`ShouldThrottle`** with fallback chain: header-based utilization → estimated utilization → conservative default
 - **Extraction throttle:** When API utilization exceeds 50%, the extraction pipeline pauses to preserve quota for interactive sessions
-- **`_track_usage` RPC** accepts `cache_read`, `cache_write`, and rate-limit fields alongside standard token counts
-- **Schema v0.52:** `token_usage` table has `cache_read` and `cache_write` columns for granular cache hit/miss tracking
+- **`_track_usage` RPC** accepts `cache_read_tokens`, `cache_write_tokens` and rate-limit fields alongside standard token counts
+- **Schema v0.52:** `token_usage` table has `cache_read_tokens` and `cache_write_tokens` columns for granular cache hit/miss tracking
 
 ---
 
@@ -50,10 +50,10 @@ locomo10.json → Ingest → Extract → Query → Judge → Report
 | Stage | What | Tool |
 |-------|------|------|
 | **Ingest** | 10 conversations → YesMem sessions (Speaker A=User, B=Assistant, original timestamps) | `yesmem locomo-bench ingest` |
-| **Extract** | Standard 4-pass extraction pipeline per conversation | `yesmem locomo-bench extract` |
-| **Query** | `hybrid_search` per question, Top-K learnings as context → LLM answers | `yesmem locomo-bench query` |
-| **Judge** | LLM judge scores Generated vs. Gold answer | `yesmem locomo-bench judge` |
-| **Report** | Aggregate per category + overall mean (categories 1-4, adversarial excluded) | `yesmem locomo-bench report` |
+| **Extract** | Standard 4-pass extraction pipeline per conversation (inside `run`) | `yesmem locomo-bench run` |
+| **Query** | `hybrid_search` per question, Top-K learnings as context → LLM answers (inside `run`) | `yesmem locomo-bench run` |
+| **Judge** | LLM judge scores Generated vs. Gold answer (inside `run`) | `yesmem locomo-bench run` |
+| **Report** | Aggregate per category + overall mean (categories 1-4, adversarial excluded) (inside `run`) | `yesmem locomo-bench run` |
 
 ### QA Categories
 
@@ -122,7 +122,7 @@ Self-updating binary distribution via GitHub Releases — no Git required on tar
 - **Extraction guard** — daemon skips update while extraction or indexing is running (atomic `extractionActive` flag)
 - **Atomic binary swap** — temp file + rename, never partial writes to live binary
 - **Backup** — old binary always preserved as `yesmem.bak` for manual rollback
-- **exec timeouts** — migrate and restart commands have 20s timeout via `context.WithTimeout`
+- **exec timeouts** — `yesmem restart` runs under a 20s `context.WithTimeout`; `yesmem migrate` gets 90s, above the storage layer's 30s SQLite busy_timeout, so a migration that only waits for a lock is not killed
 - **Non-semver handling** — commit hashes (e.g. `7ba6267`) always trigger update offer
 
 ### Daemon Integration
@@ -170,7 +170,7 @@ A `CAP.md` file declares one or more **scripts**, each with a runtime and a kind
 
 ### Lifecycle
 
-1. **Author** — write `CAP.md` (typically via the `yesmem-cap-builder` bundled skill, which ships the spec, recipes, an API reference, and 28 documented gotchas).
+1. **Author** — write `CAP.md` (typically via the `yesmem-cap-builder` bundled skill, which ships the spec, recipes, an API reference, and 40 documented gotchas).
 2. **Save** — call `save_cap` (MCP). The daemon parses the file via `internal/capfile`, validates scripts/runtimes/sandbox values, hydrates `databaseSQL` via `GetCapTableDDL`, and writes a row to `caps.db` with an auto-incrementing version.
 3. **Activate** — `activate_cap` returns `registerTool()` JS the REPL evaluates. From then on, the cap appears as a native MCP-style tool in that thread; subsequent threads re-inject it automatically.
 4. **Run** — either interactively (REPL invokes the registered tool) or via the scheduler (`mode=bash`, `cap_name=…`, `script_name=…`).
@@ -182,7 +182,9 @@ A `CAP.md` file declares one or more **scripts**, each with a runtime and a kind
 
 The installer decides from provenance, not from the revision (`installBundledCaps`, `internal/setup/setup.go`). The provenance lives in `manifest.yaml`, which ships as `caps/bundled-caps/manifest.yaml` and exists again as `<caps_dir>/manifest.yaml` next to the installed caps. One entry per cap, and it is a claim about one body: `derived_from_hash` is the digest of the CAP.md the bundle was cut from, `revision` counts the installs that reached that installation. The digest is `textutil.BodyDigest`: line endings and trailing newlines are normalized, everything else is compared byte for byte, because inside a bash or python body the case and the indentation are the program. The frontmatter `version:` is display only, it gates nothing.
 
-Three cases decide an install, and the installation's own manifest wins over the bundle's claim, because it records what that installation actually took. *(1) No entry.* Neither file names a body. A cap that sits nowhere is installed and tracked from that body on; a cap that already has a body is kept and reported. *(2) The provenance agrees with the file on disk.* The bundled body hashing like the installed body means there is nothing to write and only the mode is repaired. An entry naming the installed body means the bundle is its successor and is written, whatever `version:` says (live: telegram bundled v195 over a live body at v603). *(3) The entry names a different body.* The bundle is not that body's successor, so the installed body is kept and the conflict is reported. The report is one line per cap with both hashes and with the hash to record, because the bundle alone cannot end it: reconcile `caps/bundled-caps/<name>/CAP.md` with the installed body, then record that body's digest as `derived_from_hash`.
+Three cases decide an install, and the installation's own manifest wins over the bundle's claim, because it records what that installation actually took. *(1) No entry.* Neither file names a body. A cap that sits nowhere is installed and tracked from that body on; a cap that already has a body is kept and reported. *(2) The provenance agrees with the file on disk.* The bundled body hashing like the installed body means there is nothing to write and only the mode is repaired. A difference the daemon's own export introduced — a bumped frontmatter `version:` and a regenerated `## Database` section, scripts untouched — hashes alike for this comparison (`BodyDigestIgnoringExportArtifacts`); the stored provenance remains the full `BodyDigest` of the bundled body. An entry naming the installed body means the bundle is its successor and is written, whatever `version:` says (live: telegram bundled v195 over a live body at v603). *(3) The entry names a different body.* The bundle is not that body's successor, so the installed body is kept and the conflict is reported. The report is one line per cap with both hashes and with the hash to record, because the bundle alone cannot end it: reconcile `caps/bundled-caps/<name>/CAP.md` with the installed body, then record that body's digest as `derived_from_hash`.
+
+There is a fourth state, and it is the one a long-running installation reaches without anyone deciding it: a `save_cap` through the daemon bumps `version:` and regenerates `## Database` from the live schema, so the body on disk descends from the bundle and from the previous release at the same time. While its scripts are untouched that state takes case (2) above — the installer's same-body comparison does not count the two rewritten parts — and no claim has to describe it. Once the scripts themselves moved, no bundled claim describes the result, and writing one would be wrong in a way that is hard to see: `caps/bundled-caps/manifest.yaml` answers for the body the previous release delivered, which is what an installation that has not yet received the bundle still holds, so recording a local digest there retires that installation's only route to the publication. Reconcile such an installation in its own `<caps_dir>/manifest.yaml`, one line per cap with the digest the conflict line printed; the run after that takes case 3 and delivers the bundle. The tempting shortcut — raising the bundle's `version:` to the installed value so the two bodies become equal and the run takes case 2 — is a body edit: it moves the digest the bundled entry has to name, so it belongs in a commit of its own with the entry and the previous release's route retired on purpose.
 
 Both daemon paths answer to the same provenance. The import (`handleSaveCap`, `internal/daemon/handler_caps.go`) refuses a file whose version is below `cap_imported_version` and a file at exactly that revision while the row has been changed since that import, with two exceptions: a body the installation's manifest names was put there by the installer on purpose, so it is imported and the row adopts its revision; and a row that carries a repair on top of the body it imported is the later state, so a delivery below its watermark is refused and reported instead of overwriting the edit. A delivery ABOVE the watermark takes the file, repaired row or not: an installation that was auto-corrected still has to receive a newer bundle. The export (`WriteCapToDisk`, `internal/daemon/cap_sync.go`) writes the row over a file whose version is below the row's, except when the file is a body the manifest names and the row is clean: either the row's own source is a later revision than the file (a deliberate step back, logged with both numbers) or the row was imported from exactly this file and has nothing of its own to add. Rewriting a clean file is what must not happen, because a rewritten file no longer hashes to its manifest entry and the next release would only be reported as a conflict. Where the manifest names something else, both paths keep the counters' decision and log the pair (`the file hashes to X, the installed manifest names Y`), so a hand-edited body and a lost install stay distinguishable. Versions are per-cap revision counters, not release numbers: `save_cap` raises them, and the repo copy stays where it was. Measured 2026-10-23, under the revision gate that is gone: telegram bundled v195 against live v603, cap_search v97 against 549, adapter_e2e_test v69 against 518, changelog_check v63 against 517, cap_collect v97 against 551, chrome_headless v2 against 3. All six were silently inert. Under provenance they surface on the next `yesmem migrate` as conflicts, because the shipped manifest is self-hashed and claims nothing about a live body.
 
@@ -220,7 +222,7 @@ Takes **five positional arguments, in this order**: `model` (`haiku`, `sonnet`, 
 
 Both polyfills are defined in `internal/daemon/handler_cap_exec.go` and injected into the sandboxed shell before the handler body (after `set -e`). The socket and the `yesmem` CLI they need are registered as read-only mounts, and a missing mount refuses the run instead of failing later with an unnamed symptom.
 
-Cap-Spec v1.1 lives in the sibling project `~/projects/cap-spec`. The `yesmem-cap-builder` bundled skill (336-line `SKILL.md` + recipes, api-reference, gotchas side-files) is the canonical reference for landing a working cap in one pass — it covers the REPL VM allowlist, the `sh` 30 KB wall, `sanitize_where`, schema rules, the bundled-cap DB write-back lifecycle (including pre-commit version sync), and the jq label/apostrophe quirks.
+Cap-Spec v1.1 lives in the sibling project `~/projects/cap-spec`. The `yesmem-cap-builder` bundled skill (337-line `SKILL.md` + recipes, api-reference, gotchas side-files) is the canonical reference for landing a working cap in one pass — it covers the REPL VM allowlist, the `sh` 30 KB wall, `sanitize_where`, schema rules, the bundled-cap DB write-back lifecycle (including pre-commit version sync), and the jq label/apostrophe quirks.
 
 ---
 
@@ -443,7 +445,7 @@ Verified on the `telegram` cap (poll + reply merged into the `telegram_poll` scr
 
 The differentiator list lives once, in the "Differentiators" section above (§ between Sandbox Execution and Scheduled Agents). It is not repeated here.
 
-## Internal Packages (39)
+## Internal Packages (42)
 
 | Package | Purpose |
 |---------|---------|
@@ -459,10 +461,12 @@ The differentiator list lives once, in the "Differentiators" section above (§ b
 | `codescan` | Code intelligence: CBM scanner, scan cache keys (repo-root based), Code Map rendering, `project_scan` persistence |
 | `clustering` | Agglomerative clustering on learning embeddings (cosine 0.85) |
 | `config` | YAML configuration loader |
-| `daemon` | RPC handlers (~70 methods), lifecycle, Unix socket server, extraction orchestration, scheduler with three execution modes (agent/headless/bash) and heartbeat-driven auto-correct loop |
+| `daemon` | RPC handlers (~139 dispatch cases), lifecycle, Unix socket server, extraction orchestration, scheduler with three execution modes (agent/headless/bash) and heartbeat-driven auto-correct loop |
 | `embedding` | Vector DB, SSE inference (512d, go:embed, pure Go) |
 | `extraction` | Multi-phase LLM pipeline (extract → evolve → narrate), batch cycle every 2h, `SanitizingClient` decorator wraps LLM calls when secret redaction is enabled |
 | `graph` | File/command/project association graph |
+| `guard` | Rule guard: policy decisions (BLOCK/SUGGEST/PASS), deletion gate, project shell-block rules, nudge |
+| `guardmodel` | Model resolution for the guard's judging call |
 | `hints` | Timestamp hints with anti-habituation rotation (33 variants) |
 | `hooks` | Claude Code hook handlers (briefing, check, failure, think, resolve, session-end, idle) |
 | `httpapi` | HTTP API adapter for daemon (external integrations) |
@@ -470,7 +474,7 @@ The differentiator list lives once, in the "Differentiators" section above (§ b
 | `ingest` | Doc ingestion, format-aware chunkers (Markdown via goldmark, RST via custom parser), rich metadata extraction, hash tracking, skill detection |
 | `ivf` | Inverted file index for vector search |
 | `logrotate` | Size-based rotation for the daemon log (50 MB, 5 backups) |
-| `mcp` | MCP server (stdio), daemon proxy client, tool registration (73 tools, including `cap_proposal_decide`, `schedule`, `cap_store`) |
+| `mcp` | MCP server (stdio), daemon proxy client, tool registration (74 tools, including `cap_proposal_decide`, `schedule`, `cap_store`) |
 | `models` | Shared data types, scoring (turn-based decay, contextual, origin-aware multiplier), model ID resolution |
 | `opencode` | Reader for opencode's own config surfaces (`opencode.json`, models.json, auth.json) |
 | `orchestrator` | Multi-agent lifecycle: PTY bridge, spawn, heartbeat, crash recovery |
@@ -479,11 +483,12 @@ The differentiator list lives once, in the "Differentiators" section above (§ b
 | `repo` | Repository root resolution (worktree → main repo, submodule boundaries) |
 | `proxy` | Infinite-thread HTTP proxy (stubs, decay, narrative, collapse, reexpand, sawtooth, signals, reminders, associative context, compression, fixation detection, skill injection); FREEZE/RESTORE symmetry with eager-stub memory layer; prompt-flow isolation between `claude` and `codex` client paths |
 | `sanitize` | `Sanitizer` interface and `SecretRedactor` with 15 pattern kinds (Anthropic/OpenAI/AWS/GitHub/JWT/Bearer/SSH/GPG/IPv4-public/hex/email/phone/...); `AllowedExceptions` whitelist with full-match semantics |
-| `setup` | Interactive configuration wizard, bundled-caps installer (sha256 compare, an installed body with a higher revision is kept; writes to `~/.claude/caps/`) |
-| `storage` | SQLite persistence (~37 tables across 4 DB files: `yesmem.db`, `messages.db`, `runtime.db`, `caps.db`), migrations, FTS5, CRUD, read-only `OpenReadOnly` for CLI subcommands; full schema reference in `yesdocs/architecture/db-schema.md` |
+| `setup` | Interactive configuration wizard, bundled-caps installer (provenance check via `derived_from_hash` in `manifest.yaml`; a divergent installed body is kept and reported; writes to `~/.claude/caps/`) |
+| `storage` | SQLite persistence (~57 tables across 4 DB files: `yesmem.db`, `messages.db`, `runtime.db`, `caps.db`), migrations, FTS5, CRUD, read-only `OpenReadOnly` for CLI subcommands; full schema reference in `yesdocs/architecture/db-schema.md` |
 | `terminals` | Terminal emulator detection and launch helpers for agent windows |
 | `textutil` | Token estimation, text similarity, bigram-Jaccard, one-line log sanitising |
 | `update` | Auto-update: semver parsing, GitHub Release checker, download + checksum, atomic swap, orchestrator |
+| `verify` | DONE-claim verification: claim types, engine, verdicts, policy |
 | `wikidir` | Wiki output directory ownership: marker files and safe target resolution |
 | `wikirender` | Renders learnings, sessions, files and code intelligence into the Markdown wiki |
 
@@ -507,7 +512,7 @@ GitHub Actions workflows (`.github/workflows/`):
 - **release.yml** — Runs on version tags (`v*`). Tests on Ubuntu + macOS must pass, then GoReleaser builds binaries for `linux/darwin × amd64/arm64`. Creates GitHub Release with checksums.
 - Release flow: `git tag v1.0.3 && git push origin v1.0.3` → GitHub Actions builds + publishes.
 
-**Race gate.** `-race` runs in the `race` job and in `make test-race`, and nowhere else. It is deliberately not a whole-package run: on this host with a warm cache `go test -race ./internal/hooks` takes 653s and `./internal/storage` 875s, and the whole daemon suite exceeds go test's 600s default and panics in `TestLos57eClaudeResumeCarriesTheAllowlist`. The gate therefore runs `internal/proxy` whole and, for `internal/storage`, `internal/daemon` and `internal/hooks`, only the tests that exercise the concurrent wiring, selected by `RACE_RUN` in the Makefile (24 tests: 10 storage, 9 daemon, 5 hooks, about 50s in total instead of roughly 26 minutes). `RACE_RUN` is the single source for that selection: the Makefile target uses it directly and the CI job repeats it verbatim. The package list stands in three places (`RACE_PKGS`, the Makefile recipe, the CI job) and is cross-checked in both directions, so a package present on one side only turns the guard red instead of silently changing the gate. The guard also rejects a run without a raised timeout, a commented-out command, a swallowed exit status, a disabled job, and any name in the selection that no longer exists as a test function (`go test -run Ghost` exits 0 with "no tests to run"). The boundary stays honest rather than complete: a race in a test outside the selection is not caught here, `release.yml` runs neither the plugin suite nor `-race`, so a tag push is gated on neither, and nothing requires the `race` job in the repository's branch protection.
+**Race gate.** `-race` runs in the `race` job and in `make test-race`, and nowhere else. It is deliberately not a whole-package run: on this host with a warm cache `go test -race ./internal/hooks` takes 653s and `./internal/storage` 875s, and the whole daemon suite exceeds go test's 600s default and panics in `TestLos57eClaudeResumeCarriesTheAllowlist`. The gate therefore runs `internal/proxy` whole and, for `internal/storage`, `internal/daemon`, `internal/hooks` and `internal/guard`, only the tests that exercise the concurrent wiring, selected by `RACE_RUN` in the Makefile (24 tests: 10 storage, 9 daemon, 4 hooks, 1 guard, about 50s in total instead of roughly 26 minutes). `RACE_RUN` is the single source for that selection: the Makefile target uses it directly and the CI job repeats it verbatim. The package list stands in three places (`RACE_PKGS`, the Makefile recipe, the CI job) and is cross-checked in both directions, so a package present on one side only turns the guard red instead of silently changing the gate. The guard also rejects a run without a raised timeout, a commented-out command, a swallowed exit status, a disabled job, and any name in the selection that no longer exists as a test function (`go test -run Ghost` exits 0 with "no tests to run"). The boundary stays honest rather than complete: a race in a test outside the selection is not caught here, `release.yml` runs neither the plugin suite nor `-race`, so a tag push is gated on neither, and nothing requires the `race` job in the repository's branch protection.
 
 **Test surface.** `make test` runs the Go suite (`test-go`) and the plugin's bun suite (`test-plugin`); `make test-go` and `make test-plugin` run either half alone. The plugin suite is not self-contained: `code_nav_test.ts` reads the shared fixture `internal/hooks/testdata/codenav_parity.json`, so it only runs inside the repository, and `bun` has to be found through `BUN` (PATH lookup with a `~/.bun/bin/bun` fallback) because it is not on PATH in every shell. `make update` validates through `make test`, so it now needs bun too; without it the target stops after the dependency update with the message from `test-plugin`. CI never runs `make test` itself, so the recipes are covered by the guard test's structure scan and by local runs, not by a workflow.
 

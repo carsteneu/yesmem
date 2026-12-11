@@ -15,9 +15,25 @@ package capfile
 // ignored file does no harm once nothing imports it.
 var RetiredBundledCaps = []string{"wiki_export"}
 
-// IsRetiredCap reports whether name is one of the caps in RetiredBundledCaps.
+// RetiredCaps names caps that were retired by decision and whose CAP.md may still sit in a user caps
+// directory. The import path honours the same list, so a row that was deleted on purpose cannot come back at
+// the next daemon start just because a file outlived it.
+//
+// rule_guard is the case that forced it: the pre-tool-call guard lives in internal/guard and the opencode
+// plugin now, so a cap that called the model directly was a second, competing enforcement path. Its file stays
+// on disk for the owner; the name is what is retired.
+var RetiredCaps = []string{"rule_guard"}
+
+// IsRetiredCap reports whether name is one of the caps that are gone for good.
 func IsRetiredCap(name string) bool {
+	// Two loops rather than append: this runs once per cap row on the catalogue path, and an append would
+	// write into a shared backing array the day either slice gains spare capacity.
 	for _, retired := range RetiredBundledCaps {
+		if name == retired {
+			return true
+		}
+	}
+	for _, retired := range RetiredCaps {
 		if name == retired {
 			return true
 		}

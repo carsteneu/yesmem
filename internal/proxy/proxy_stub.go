@@ -350,6 +350,26 @@ func (s *Server) runStubCycle(messages []any, req map[string]any, reqIdx, decayI
 // fresh tail would be too small to keep working at all.
 const minContentBudget = 10000
 
+// frozenStubFor returns the frozen prefix of a thread, recounting a prefix that
+// was restored from persisted state. Such an entry carries the token count of the
+// process that froze it — a count from a previous estimator generation after an
+// upgrade — and that number becomes the numerator of every following calibration
+// sample: with a 658k count for 12 messages the thread's ratio stays pinned at
+// ~0.1 long after the counter itself was fixed, and its collapse budget is ten
+// times too large in units that are accurate again.
+func (s *Server) frozenStubFor(threadID string, messages []any) *FrozenResult {
+	if s.frozenStubs == nil {
+		return nil
+	}
+	frozen := s.frozenStubs.Get(threadID, messages)
+	if frozen == nil || !frozen.LoadedTokens {
+		return frozen
+	}
+	frozen.Tokens = s.countMessageTokens(frozen.Messages)
+	s.frozenStubs.AdoptTokens(threadID, frozen.Tokens)
+	return frozen
+}
+
 // estimateFactor returns the measured actual/estimate ratio for a thread
 // (1.0 when no sample exists yet).
 func (s *Server) estimateFactor(threadID string) float64 {

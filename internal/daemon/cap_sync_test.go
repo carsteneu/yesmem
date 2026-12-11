@@ -114,7 +114,7 @@ func TestWriteCapToDisk_CreatesFile(t *testing.T) {
 		Tags: []string{"test"},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -144,7 +144,7 @@ func TestWriteCapToDisk_HydratesDatabaseSQLFromStore(t *testing.T) {
 
 	looker := &stubDDLLooker{ddl: "CREATE TABLE cap_test_tool__items (id TEXT PRIMARY KEY);"}
 
-	if err := WriteCapToDisk(meta, "", dir, looker, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, looker, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -165,7 +165,7 @@ func TestWriteCapToDisk_NilLookerSkipsHydration(t *testing.T) {
 		},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -185,7 +185,7 @@ func TestCapMetaToCapFile(t *testing.T) {
 		},
 		Tags: []string{"a"},
 	}
-	cf := CapMetaToCapFile(meta, "myproject", ProfileStandard)
+	cf := CapMetaToCapFile(meta, "myproject", ProfileStandard, false)
 
 	if cf.Name != "myrepl" {
 		t.Errorf("Name = %q, want myrepl", cf.Name)
@@ -216,7 +216,7 @@ func TestCapMetaToCapFile_NoProject(t *testing.T) {
 			{Name: "global_tool", Kind: "tool", Runtime: "bash", Body: "echo global", Schema: `{"type":"object"}`},
 		},
 	}
-	cf := CapMetaToCapFile(meta, "", ProfileStandard)
+	cf := CapMetaToCapFile(meta, "", ProfileStandard, false)
 
 	if cf.Scope != "user" {
 		t.Errorf("Scope = %q, want user", cf.Scope)
@@ -235,7 +235,7 @@ func TestCapsDirWatcher_DetectsNewFile(t *testing.T) {
 	dir := t.TempDir()
 	w := NewCapsDirWatcher()
 
-	if changed := w.ScanChanged(dir); len(changed) != 0 {
+	if changed := w.ScanChanged(dir, false); len(changed) != 0 {
 		t.Fatalf("empty dir: want 0 changed, got %d", len(changed))
 	}
 
@@ -248,7 +248,7 @@ func TestCapsDirWatcher_DetectsNewFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed := w.ScanChanged(dir)
+	changed := w.ScanChanged(dir, false)
 	if len(changed) != 1 {
 		t.Fatalf("new file: want 1 changed, got %d", len(changed))
 	}
@@ -256,7 +256,7 @@ func TestCapsDirWatcher_DetectsNewFile(t *testing.T) {
 		t.Errorf("name: want my_cap, got %q", changed[0].Name)
 	}
 
-	if changed = w.ScanChanged(dir); len(changed) != 0 {
+	if changed = w.ScanChanged(dir, false); len(changed) != 0 {
 		t.Errorf("no change: want 0, got %d", len(changed))
 	}
 }
@@ -274,14 +274,14 @@ func TestCapsDirWatcher_DetectsModifiedFile(t *testing.T) {
 	if err := os.WriteFile(capPath, body1, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	w.ScanChanged(dir)
+	w.ScanChanged(dir, false)
 
 	body2 := []byte("---\nname: my_cap\ndescription: v2\n---\n\n## Purpose\n\nV2.\n\n## Scripts\n\n### my_cap\nkind: tool\nschema: {\"type\":\"object\"}\n\n```bash\necho v2\n```\n")
 	if err := os.WriteFile(capPath, body2, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	changed := w.ScanChanged(dir)
+	changed := w.ScanChanged(dir, false)
 	if len(changed) != 1 {
 		t.Fatalf("modified: want 1 changed, got %d", len(changed))
 	}
@@ -302,7 +302,7 @@ func TestCapsDirWatcher_IgnoresParseErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if changed := w.ScanChanged(dir); len(changed) != 0 {
+	if changed := w.ScanChanged(dir, false); len(changed) != 0 {
 		t.Errorf("parse error: want 0 changed, got %d", len(changed))
 	}
 }
@@ -343,7 +343,7 @@ func TestWriteCapToDisk_SkipsWhenDiskVersionEqual(t *testing.T) {
 		},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -369,7 +369,7 @@ func TestWriteCapToDisk_SkipsWhenDiskVersionHigher(t *testing.T) {
 		},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -392,7 +392,7 @@ func TestWriteCapToDisk_OverwritesWhenDiskVersionLower(t *testing.T) {
 		},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -414,7 +414,7 @@ func TestWriteCapToDisk_OverwritesWhenDiskMissing(t *testing.T) {
 		},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -448,7 +448,7 @@ func TestWriteCapToDisk_OverwritesWhenDiskCorrupt(t *testing.T) {
 		},
 	}
 
-	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard); err != nil {
+	if err := WriteCapToDisk(meta, "", dir, nil, ProfileStandard, false); err != nil {
 		t.Fatalf("WriteCapToDisk: %v", err)
 	}
 
@@ -610,6 +610,7 @@ func TestSyncCapsFromDisk_HonoursAutoActiveFalse(t *testing.T) {
 func TestHandleSaveCap_StaleVersionIsNotAnUpdate(t *testing.T) {
 	h, _ := mustHandler(t)
 	base := map[string]any{
+		"scope":       "user",
 		"name":        "churn",
 		"description": "churn",
 		"scripts":     `[{"name":"run","kind":"tool","runtime":"bash","body":"echo hi","schema":"{}"}]`,
@@ -621,6 +622,7 @@ func TestHandleSaveCap_StaleVersionIsNotAnUpdate(t *testing.T) {
 	}
 
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "churn",
 		"description": "churn",
 		"version":     float64(1),
@@ -650,6 +652,11 @@ func TestSyncCapsFromDisk_StrayCopyDoesNotSupersedeOriginal(t *testing.T) {
 		Name:        "telegram",
 		Description: "Telegram",
 		Version:     7,
+		// The file carries a Purpose and the two sections Render writes, and the
+		// content comparison covers them: a row without them would be an update
+		// on its own, which is not what the stray-copy case is about.
+		Purpose:  "P",
+		Sections: []CapSectionMeta{{Name: "Purpose"}, {Name: "Scripts"}},
 		Scripts: []ScriptMeta{{
 			Name: "telegram", Kind: "handler", Runtime: "bash", Lang: "bash", Body: "echo ok",
 		}},
@@ -736,6 +743,10 @@ func TestSyncCapsFromDisk_ReportsAnUnchangedFileAsUnchanged(t *testing.T) {
 	}
 	seedCapMeta(t, s, CapMeta{
 		Name: "same", Description: "Same", Version: 4, Scope: "user",
+		// The row holds the file's documentation as well: Purpose and the section
+		// order are part of what "the store already has" means now.
+		Purpose:  "P",
+		Sections: []CapSectionMeta{{Name: "Purpose"}, {Name: "Scripts"}},
 		Scripts: []ScriptMeta{{
 			Name: "same", Kind: "handler", Runtime: "bash", Lang: "bash", Body: "echo ok",
 			Sandbox: "standard", AllowedHosts: []string{"api.example.com"},

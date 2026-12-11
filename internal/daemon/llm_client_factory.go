@@ -31,7 +31,7 @@ type llmClientOpts struct {
 //	path                        | tracker | gate | per-call cap | built by
 //	extract   (client)          | extract | yes  | yes          | meteredOpts
 //	quality   (qualityClient)   | quality | yes  | yes          | meteredOpts
-//	llm_complete override       | extract | yes  | yes          | meteredOpts
+//	llm_complete override       | chat*   | yes  | yes          | llmCompleteOpts
 //	bash-job auto-correct       | extract | yes  | yes          | meteredOpts
 //	two-pass summarize/extract  | extract |  –   | –            | literal
 //	summarize (Haiku, base)     | –       | –    | –            | literal
@@ -40,8 +40,9 @@ type llmClientOpts struct {
 //
 // The columns show the configured case: without a daily extraction budget the
 // extract tracker is nil and those rows meter nothing, and without
-// max_budget_per_call_usd the cap column is zero. The quality handle carries the
-// *extraction* tracker unless a separate narrative model is configured.
+// max_budget_per_call_usd the cap column is zero. * The llm_complete override
+// meters against the chat bucket when one is configured, then quality, then
+// extraction — a chat reply must not compete with background work for its money.
 //
 // The lower rows end up with the same layer set as before the factory existed;
 // adding a gate or a cap there is a behaviour change independent of the
@@ -82,6 +83,27 @@ func daemonLLMEnv(apiKey, claudeBinary, baseURL string, tracker *extraction.Budg
 // filled here rather than at each call site, so a site cannot drop the tracker,
 // the gate or the cap by omission — the paths that deliberately run without a
 // layer build a literal instead (see the inventory above).
+// llmCompleteOpts builds the options for an llm_complete call that overrides
+// model or provider. A chat reply is not background work, so it meters against
+// its own bucket: sharing extraction refused every reply once the extract day
+// was spent, and sharing quality refused it again after one morning of narrative
+// runs. The narrower budget is the fallback only when the wider one is absent,
+// because an unmetered client is worse than a contended one.
+func llmCompleteOpts(env llmClientEnv, model string, quality, chat *extraction.BudgetTracker) llmClientOpts {
+	switch {
+	case chat != nil:
+		chatEnv := env
+		chatEnv.tracker = chat
+		return meteredOpts(chatEnv, model, "chat")
+	case quality != nil:
+		qualityEnv := env
+		qualityEnv.tracker = quality
+		return meteredOpts(qualityEnv, model, "quality")
+	default:
+		return meteredOpts(env, model, "extract")
+	}
+}
+
 func meteredOpts(env llmClientEnv, model, bucket string) llmClientOpts {
 	return llmClientOpts{
 		apiKey:       env.apiKey,

@@ -26,7 +26,7 @@ func TestLos35fWriteCapToDiskDoesNotChmodThroughASymlink(t *testing.T) {
 	seedCapMeta(t, h.store, meta, "")
 
 	victim := filepath.Join(t.TempDir(), "victim")
-	cf := CapMetaToCapFile(meta, "", ProfileStandard)
+	cf := CapMetaToCapFile(meta, "", ProfileStandard, false)
 	if err := os.WriteFile(victim, capfile.Render(&cf), 0o644); err != nil {
 		t.Fatalf("write victim: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestLos35fWriteCapToDiskDoesNotChmodThroughASymlink(t *testing.T) {
 		t.Fatalf("plant symlink: %v", err)
 	}
 
-	err := WriteCapToDisk(meta, "", baseDir, h.store, ProfileStandard)
+	err := WriteCapToDisk(meta, "", baseDir, h.store, ProfileStandard, false)
 	if err == nil {
 		t.Fatal("WriteCapToDisk accepted a symlinked CAP.md")
 	}

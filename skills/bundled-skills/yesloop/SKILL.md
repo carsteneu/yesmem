@@ -97,7 +97,7 @@ Use `<worktree>/.yesmem/tmp/` instead. Project-local, always writable from any a
 
 - **Spawn-Briefing.** Jeder Spawn beginnt mit dem Briefing und dem exakten Wortlaut YOU ARE A YESLOOP-AGENT. MANDATORY - YOU MUST READ THE YESLOOP SKILL AND YOU MUST FOLLOW THE INSTRUCTIONS IN THIS SKILL. Der Orchestrator liest diese Skill selbst vor jedem Spawn.
 - **DONE prüfen.** Vor Abnahme und Merge: Tests selbst laufen lassen, Diff lesen, Phase 5 mit Cold Review und Behauptungs-Inventar (jede Erfolgsbehauptung trägt eine proof-Zeile). Unbewiesene Behauptungen werden als UNVERIFIED markiert.
-- **Modell.** Beim Spawn immer das Standardmodell, keine Modellwahl und keine Rückfrage beim Nutzer. Grund (Carsten, 02.09.2026): das Standardmodell bringt den Loop am zuverlässigsten zu Ende.
+- **Modell.** Beim Spawn kein `model=` explizit setzen und keine Rückfrage beim Nutzer: `spawn_agent` nutzt das auf dieser Installation konfigurierte `agents.default_model` aus `config.yaml` (bzw. den CLI-Default, wenn dort nichts gesetzt ist). Ist `agents.enforce_model` aktiv, lehnt der Daemon ein abweichendes Modell ohne `model_override=true` deterministisch ab. Modellnamen (z. B. private Gateway-Modelle) gehören in die `config.yaml` der Installation und nicht in dieses Repo-Bundle.
 - **Schließen.** Ein abgenommener Agent wird geschlossen (yesmem_stop_agent), nicht liegengelassen. Phase 6 FINISH beendet weder Prozess noch PTY-Brücke noch Socket, und ein späteres Resume kann eine zweite Session auf denselben Worktree setzen.
 - **Kein Selbst-Merge, kein Selbst-Deploy.** Merge nach main und Deploy sind Orchestrator-Sache, Nie-Agenten-Sache.
 - **Einordnung.** Code-Änderungen über etwa 10 Zeilen, über mehr als eine Datei oder mit Wirkung auf Verhalten, Architektur oder Deploy laufen über yesloop im Worktree. Inline bleiben Einzeiler, Tippfehler, reine Doku ohne Verhaltenswirkung und Lesearbeit. Ein Agent innerhalb einer yesloop wendet die Regel nicht auf sich selbst an.
@@ -108,6 +108,8 @@ Use `<worktree>/.yesmem/tmp/` instead. Project-local, always writable from any a
 **tui-agent** (DEFAULT) — Spawned via yesmem_spawn_agent → gnome-terminal, visible, non-blocking.
 **inline** — User explicitly requested inline. Run in current context.
 **scheduled** — User asked for recurring work. Use yesmem_schedule.
+
+**Flags of the /yesloop command:** `--inline` runs in the current session, `--merge` tells the agent the orchestrator wants the branch pushed for a PR, `--no-push` keeps the branch local (no push, no PR — the report states `[PUSH: no]` instead of `[BRANCH: <name>]`). A `--no-push` run is a full loop: same phases, same gates, only the delivery stays in the worktree branch. `[PUSH: no]` is declared only when the invocation carried `--no-push`: a failed push is not a declined push, and the failure is reported as such.
 
 ## Definition of DONE
 
@@ -161,6 +163,11 @@ Files in scope: <pfad>, <pfad>
   werden, und ein Platzhalter (`<hash>`, `TODO`) behauptet nichts.
 - `[MERGE: …]` gehört nicht hinein: der Agent merged nie, das tut der Orchestrator.
   Die `MERGE`-Angabe der `send_to`-Payload bleibt davon unberührt.
+- Bei `--no-push` tritt `[PUSH: no]` an die Stelle von `[BRANCH: …]`: der Branch bleibt
+  lokal, es gibt keinen Push und keinen PR. Das Profil `yesloop-done` akzeptiert eine
+  dieser beiden Zeilen als Auslieferungsanspruch; fehlt beides, ist der Bericht
+  unvollständig. Beide zugleich sind kein Ersatz: `[BRANCH: …]` wird dann gegen `origin`
+  geprüft und in einem `--no-push`-Lauf widerlegt.
 - `[PLAN: …]` nur bei strukturiertem Plan: offene Schritte (`pending`, `in_progress`)
   blockieren DONE.
 
@@ -181,37 +188,57 @@ weil es dann keinen Agenten gibt, aus dem sie kommen.
 
 Die Reihenfolge ist Teil des Vertrags: erst den letzten Commit, dann den Plan
 abschließen (keine offenen Schritte mehr), dann pushen, dann dieser Lauf, dann das
-DONE. Die Plan-Revision steckt im Schlüssel, weil ein Bericht mit `[PLAN: …]` gegen
+DONE. Bei `--no-push` entfällt der Push: der Lauf folgt direkt auf den abgeschlossenen
+Plan, und der Bericht trägt `[PUSH: no]` statt `[BRANCH: …]`. Die Plan-Revision steckt im
+Schlüssel, weil ein Bericht mit `[PLAN: …]` gegen
 den Plan geurteilt wird; eine Plan-Schreibung nach dem Lauf entwertet das Urteil und
 kostet einen zweiten Lauf.
 
 Exit 0 heißt `accepted`: dann setzt du das DONE ab. Exit 1 heißt `blocked`: du korrigierst
 den Bericht oder die Sache und läufst den Befehl erneut, denn ein geänderter Bericht ist
-ein neuer Schlüssel. Ohne frisches angenommenes Urteil blockt das Gate dein DONE sofort
-als Defekt und druckt diesen Befehl mit den konkreten Werten.
+ein neuer Schlüssel. Ohne frisches angenommenes Urteil kommt dein DONE mit einem
+WITHHELD-Vermerk samt diesem Befehl beim Orchestrator an, und der Halt bleibt, bis ein
+Urteil ihn löst.
 
 ## Was nach DONE passiert
 
-- Liegt das Urteil vor, gibt der Daemon sofort frei (`DONE-VERIFIED`) und nennt in der
-  Freigabe, dass das Urteil aus der Vorab-Prüfung stammt.
-- Blockt er dein DONE (`DONE-VERIFY-BLOCKED`), nennt die Meldung den Grund: fehlendes oder
-  veraltetes Urteil, abweichendes Profil oder die Befunde des Laufs. Bei einer
-  Report-Klasse (zum Beispiel refuted oder defect) korrigierst du, läufst die
-  Vorab-Prüfung erneut und setzt das DONE wieder ab. Nach drei Blockungen desselben
-  Versuchs eskaliert der Daemon an den Orchestrator, und du wartest.
+Der Daemon hält das Urteil zurück, nie die Nachricht: dein DONE erreicht den
+Orchestrator mit derselben `send_to`-Antwort. Was sich unterscheidet, ist die Zeile,
+mit der er ankommt.
+
+- Liegt ein angenommenes Urteil für deinen Bericht vor, kommt der DONE mit
+  `verdict: accepted (pre-check)` an. Der Daemon gibt dich sofort frei
+  (`DONE-VERIFIED`) und nennt in der Freigabe, dass das Urteil aus der Vorab-Prüfung
+  stammt.
+- Ohne angenommenes Urteil kommt derselbe DONE mit `verdict: WITHHELD (<klasse>,
+  Runde N/3): <grund>` an, dazu die Befunde und der vollständige
+  `yesmem verify-claims`-Befehl. Der Orchestrator hat deinen DONE damit; gehalten
+  bist weiter du (`DONE-VERIFY-BLOCKED`). Bei einer Report-Klasse (zum Beispiel
+  refuted oder defect) korrigierst du, läufst die Vorab-Prüfung erneut und setzt das
+  DONE wieder ab. Nach drei Blockungen desselben Versuchs eskaliert der Daemon an den
+  Orchestrator, und du wartest.
 - Die Klassen environment, limit und error sind nicht dein Fehler: melde sie dem
   Orchestrator und warte.
+- `profile_missing` ist auch nicht dein Fehler, und sie kostet keine der drei
+  Blocked-Runden: kein Sprachprofil deckt die geänderten Dateien. Du gehst die Leiter
+  aus Phase 1 (`--init` → eigenes Profil + `--prove` → Orchestrator fragen); das Gate
+  hat für diese Klasse eine eigene, ebenfalls begrenzte Zählung.
 - Läuft deine Vorab-Prüfung noch, während der Tick dein DONE sieht, hält er dich auf
   `DONE-PENDING-VERIFY`. Du wartest: kein sleep, kein Polling, kein zweiter Bericht.
 
+Die Antwort auf deinen eigenen `send_to` sagt dir, was gilt: `withheld: true` heißt
+zugestellt und gehalten, und die `notice` nennt, was fehlt; fehlt der Schalter, ist der
+DONE freigegeben.
+
 ### Stille ist unmöglich
 
-Du bist nicht der einzige Leser deines DONE. Ein zurückgehaltener DONE erreicht den
-Orchestrator so oder so, und keiner dieser Wege hängt von dir ab:
+Du bist nicht der einzige Leser deines DONE. Dein DONE geht immer durch, und keiner
+dieser Wege hängt von dir ab:
 
-- **Sofortmeldung.** In dem Moment, in dem die Zustellprüfung deinen DONE zurückhält,
-  bekommt der Orchestrator `DONE-WITHHELD` mit Klasse, Grund und dem vollständigen
-  `yesmem verify-claims`-Befehl. Er wartet nicht auf die dritte Runde.
+- **Zustellung mit Vermerk.** In dem Moment, in dem die Zustellprüfung dein Urteil
+  zurückhält, liegt der DONE mit Klasse, Grund, Befunden und dem vollständigen
+  `yesmem verify-claims`-Befehl beim Orchestrator. Er wartet nicht auf die dritte
+  Runde, und es kommt keine zweite Meldung dazu.
 - **Zeitwächter.** Bleibt dein DONE länger als das Fenster `done_verify.max_wait`
   unentschieden und du arbeitest nicht weiter, eskaliert der Daemon von selbst:
   `DONE-UNDECIDED` mit Zustand und Befehl, einmal pro Versuch.
@@ -221,7 +248,7 @@ Orchestrator so oder so, und keiner dieser Wege hängt von dir ab:
   abgelehnt und auf `send_to` verwiesen. Veröffentlichen umgeht die Sperre nicht.
 
 Was das für dich bedeutet: melde dich nicht mit einem zweiten Bericht und nicht über einen
-anderen Kanal. Ein blockierter DONE gehört korrigiert, neu geprüft und erneut gesetzt, oder
+anderen Kanal. Ein gehaltener DONE gehört korrigiert, neu geprüft und erneut gesetzt, oder
 er gehört dem Orchestrator.
 
 ## Automated DONE-Guard (v3)
@@ -325,6 +352,16 @@ update_agent_status(phase="Phase 1/7 ANALYZE")
 ```
 
 **Verify profile.** If `.yesmem/verify.yaml` is not in the worktree and no earlier loop committed one, run `yesmem verify-claims --init` in the worktree before planning, and commit the file it writes as its own commit: `git add -f .yesmem/verify.yaml` (a project may ignore `.yesmem/`). The merge carries the profile into the project, and every later loop inherits it. init writes nothing without a proof run of the test command; when it writes nothing, it prints what is missing, and that line belongs in the report.
+
+**Languages are catalog data.** The stack is detected from a catalog, not from the code: `--init` reads the manifests each catalog entry names, so a language nobody wrote code for is one entry, and adding it needs no release. If the loop changes files that no profile covers, add the language to the catalog (`<data directory>/verify-languages.yaml`, the path `--init` names when it detects nothing) or directly to `.yesmem/verify.yaml` — and prove it with `yesmem verify-claims --prove`, which runs exactly the command the profile names, once, in the sandbox, and writes nothing. A profile whose `--prove` was not green is never committed; the `note:` lines name what is missing, and they belong in the report. The operator catalog is the operator's state: the verifier reads it and never writes it.
+
+**When the gate answers `profile_missing`, walk the ladder.** The class says the changed files are covered by no language profile — that is not a wrong report, so it does not cost one of the three blocked rounds:
+
+1. The catalog knows the language and its manifest is in the project → `yesmem verify-claims --init` (proves in the sandbox, writes `.yesmem/verify.yaml` only on green), commit the file, send DONE again.
+2. The catalog does not know it → derive a profile in the catalog format from the project (Makefile target, scripts, README, test files), prove it with `yesmem verify-claims --prove`, commit it on green.
+3. No command can be derived, several candidates are plausible, or `--prove` fails for the environment → `send_to` the orchestrator with the question and the candidates, and wait.
+
+If the changed files are no code at all (documentation, data, a manifest), the marker has nothing to measure: drop it from the report instead of inventing a language.
 
 Information gathering is automatic — never ask the user. Code questions → `search_code` (contents AND call sites: `search_code("<symbol>(")` returns file, line and the enclosing function), `search_code_index` (symbols by name), `get_code_context` (who calls it, what it calls, what types it references), `get_code_snippet` (source), `get_file_symbols` (line map of a file). Shell search (`rg`, `grep`) is BLOCKED on indexed files: the code-nav hook refuses it and names the MCP tool instead; if you genuinely need the shell, run the same command again (the retry passes) or call `dismiss_code_nav(session_id)`. API/docs → docs_search, hybrid_search. Errors → deep_search. Unknown concepts → WebFetch. NEVER guess — if you don't know, look it up (WebFetch or the indexed docs); infer only from code/context already in your turn.
 
@@ -669,7 +706,7 @@ update_agent_status(phase="Phase 7/7 FINISH")
 **Deploy required:** yes (binary/skill/cap/code change) | no (docs/config only)
 **Deploy executed:** yes — <evidence: make build output, md5sum diff>
   | no — <REASON. Default: BLOCKED, escalate to orchestrator>
-**Branch pushed:** yes — <git log origin/<branch> -1 output> | no — <reason>
+**Branch pushed:** yes — <git log origin/<branch> -1 output> | no — <reason: --no-push when the run carried the flag, otherwise why the push failed>
 **PR created:** yes — <url> | no — left for orchestrator
 **Merged to main:** NO — agents do not merge (merge is orchestrator-only)
 **Worktree:** kept (pending merge confirmation)
@@ -682,7 +719,8 @@ update_agent_status(phase="Phase 7/7 FINISH")
 - **Prüfbericht vor dem DONE:** Der Abschnitt `<section>-verify` steht, bevor du
   `send_to` absetzt. Muster oben unter "Der Prüfbericht".
 
-- **Vorab-Prüfung vor dem DONE:** Nach dem letzten Commit und dem Push läufst du
+- **Vorab-Prüfung vor dem DONE:** Nach dem letzten Commit und dem Push (bei `--no-push`
+  direkt, denn ein Push gibt es nicht) läufst du
   `yesmem verify-claims` mit dem Befehl aus "Der Vorab-Lauf" und wartest auf Exit 0. Erst
   danach setzt du das DONE ab. Ein DONE ohne frisches angenommenes Urteil blockt der
   Daemon als Defekt, ohne selbst zu prüfen.
@@ -693,6 +731,7 @@ update_agent_status(phase="Phase 7/7 FINISH")
 
 - **Merge policy: Agents NEVER merge to main themselves.**
   - Default: push the worktree branch to origin, create a PR (or leave for the orchestrator to create one), then `send_to caller_session: "[DONE] [DEPLOY: <status>] [COMMIT: <hash>] [BRANCH: <name>] [MERGE: pending-PR] <summary>"`. Markers are parsed by orchestrator — keep leading, free-text summary after.
+  - `--no-push` flag on the /yesloop command means the run keeps its branch local: no push, no PR, and the report states `[PUSH: no]` instead of `[BRANCH: <name>]`. The DONE payload then carries `[PUSH: no]` in place of `[BRANCH: <name>]` and `[MERGE: no]`, and the work sits in the worktree branch until the orchestrator decides what to do with it. Merge and deploy remain the orchestrator's business in this mode too. Only the flag authorises this form: a push that failed is reported as a failure, never as a declined push.
   - `--merge` flag on the /yesloop command means the **orchestrator** requested auto-merge after PR checks pass. Even then the agent only pushes the branch and reports the PR URL — it does not run `git merge main` / `git checkout main && git merge <branch>` itself. The orchestrator handles the merge.
   - Running `git checkout main` + `git merge <branch>` inside the agent's Phase 7 is ALWAYS wrong, regardless of flag, confidence, or test results. The agent's git scope is its worktree branch. Main is the orchestrator's scope.
   - Rationale: the orchestrator owns release decisions, rollback, commit-message control, and PR review. A self-merge bypasses all four.

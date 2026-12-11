@@ -25,16 +25,19 @@ type Policy struct {
 // YesloopDonePolicy is the DONE gate's policy.
 //
 // Two kinds are tolerated because the verifier sees the repository, not the
-// outside world: a deploy reached a machine it cannot inspect, and a merge
-// stated as a status token ("no", "pending-PR") names no branch to derive. A
-// merge that names a real branch is still judged, and refuted when the
-// repository contradicts it.
+// outside world: a deploy reached a machine it cannot inspect, and a declined
+// push states that a --no-push run kept its branch local, a negative the
+// verifier cannot derive (a ref missing from the local origin may still be
+// published). A merge stated as a status token ("no", "pending-PR") names no
+// branch to derive. A merge that names a real branch is still judged, and
+// refuted when the repository contradicts it; a pushed branch is judged through
+// [BRANCH:], never through [PUSH:].
 //
 // One kind is denied even when confirmed: a test run that honestly reports a
 // non-zero exit. The claim is true and the work is not done.
 func YesloopDonePolicy() Policy {
 	return Policy{
-		Tolerate:      map[string]bool{"deploy": true, "merge": true},
+		Tolerate:      map[string]bool{"deploy": true, "merge": true, "push": true},
 		DenyConfirmed: []string{"tests_exit"},
 	}
 }
@@ -125,7 +128,7 @@ func blockingReasons(verdicts []Verdict) string {
 // outranks a plain unverifiable claim. A report that blocked nothing but
 // confirmed nothing is not success either.
 func (p Policy) Decide(verdicts []Verdict) Decision {
-	var refuted, defect, limit, environment, unverifiable, denied []Verdict
+	var refuted, defect, limit, environment, unverifiable, denied, profileMissing []Verdict
 	confirmed := 0
 	for _, verdict := range verdicts {
 		switch verdict.Status {
@@ -151,6 +154,8 @@ func (p Policy) Decide(verdicts []Verdict) Decision {
 			limit = append(limit, verdict)
 		case ClassEnvironment:
 			environment = append(environment, verdict)
+		case ClassProfileMissing:
+			profileMissing = append(profileMissing, verdict)
 		default:
 			if !p.Tolerate[verdict.Kind] {
 				unverifiable = append(unverifiable, verdict)
@@ -169,6 +174,10 @@ func (p Policy) Decide(verdicts []Verdict) Decision {
 		// report itself says the work is not done, and a retry would only re-derive
 		// the same answer.
 		{"failed", denied, "confirmed and still not a completion"},
+		// A language profile gap outranks a budget: the agent has one thing to add,
+		// and asking for more time would not help. It never outranks a real defect,
+		// because that is the report's own fault.
+		{"profile_missing", profileMissing, "in need of a language profile"},
 		{"limit", limit, "an exhausted budget"},
 		{"environment", environment, "an environment gap"},
 		{"unverifiable", unverifiable, "unverifiable"},

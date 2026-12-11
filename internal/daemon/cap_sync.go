@@ -15,6 +15,27 @@ import (
 	"github.com/carsteneu/yesmem/internal/textutil"
 )
 
+// capNameHasOneBinding answers whether no other active row of name lives in the
+// other binding. The export needs it: a name that is live as a global cap AND as a
+// project copy has no single file that describes it (YM-402).
+func (h *Handler) capNameHasOneBinding(name, project string) bool {
+	rows, err := h.store.GetActiveLearnings("cap", "", "", "", 0)
+	if err != nil {
+		// A read that failed is no evidence for rewriting a file.
+		return false
+	}
+	for _, l := range rows {
+		meta, pErr := ParseCapMeta(l.Context)
+		if pErr != nil || meta.Name != name {
+			continue
+		}
+		if (l.Project == "") != (project == "") {
+			return false
+		}
+	}
+	return true
+}
+
 // CapFileToParams flattens a parsed CAP.md into the param map expected by
 // handleSaveCap. Scripts are passed as a JSON array string.
 func CapFileToParams(cf capfile.CapFile) map[string]any {
@@ -58,19 +79,64 @@ func CapFileToParams(cf capfile.CapFile) map[string]any {
 	if cf.Scope != "" {
 		params["scope"] = cf.Scope
 	}
+	// Passed even when empty: an absent param inherits the row's exposure, and a
+	// file that says nothing means "not published" and has to say so.
+	params["expose"] = cf.Expose
 	if len(cf.Actions) > 0 {
 		actionsJSON, _ := json.Marshal(cf.Actions)
 		params["actions"] = string(actionsJSON)
+	}
+	// The purpose and the section order are documentation the file carries, and a
+	// file is a complete statement about its cap: both are passed even when empty,
+	// so a section deleted on disk does not survive in the row.
+	params["purpose"] = cf.Purpose
+	params["preamble"] = cf.Preamble
+	if len(cf.Sections) > 0 {
+		// The parser reads a repeated "## Scripts" from its LAST occurrence, and
+		// Render writes a modelled section once. Keeping the last slot is what makes
+		// the row reproduce the body the parser actually took.
+		lastModelled := map[string]int{}
+		for i, s := range cf.Sections {
+			if capfile.IsModelledSection(s.Name) {
+				lastModelled[s.Name] = i
+			}
+		}
+		sections := make([]CapSectionMeta, 0, len(cf.Sections))
+		for i, s := range cf.Sections {
+			// An empty "## " header is malformed input, not a section: it has no
+			// name to be rendered back under, and refusing the import over it would
+			// take the whole cap down.
+			if strings.TrimSpace(s.Name) == "" {
+				continue
+			}
+			if capfile.IsModelledSection(s.Name) && lastModelled[s.Name] != i {
+				continue
+			}
+			section := CapSectionMeta{Name: s.Name}
+			if !capfile.IsModelledSection(s.Name) {
+				section.Body = s.Body
+			}
+			sections = append(sections, section)
+		}
+		if len(sections) > 0 {
+			if sectionsJSON, err := json.Marshal(sections); err == nil {
+				params["sections"] = string(sectionsJSON)
+			}
+		}
 	}
 	return params
 }
 
 // CapMetaToCapFile converts stored cap metadata into the disk format. The
 // project string indicates project-scoped caps when non-empty. defaultProfile is
-// the configured default a script inherits when it names none; a project-scoped
-// cap may not run unsandboxed, so that value decides which scripts the file has
-// to repair on the way out.
-func CapMetaToCapFile(meta CapMeta, project string, defaultProfile SandboxProfile) capfile.CapFile {
+// the configured default a script inherits when it names none; while the lock is
+// on, a project-scoped cap may not run unsandboxed, so that value decides which
+// scripts the file has to repair on the way out.
+//
+// With the lock off the row's own value is exported as it is: a repair the
+// running configuration does not demand would change what the cap does after a
+// round trip.
+func CapMetaToCapFile(meta CapMeta, project string, defaultProfile SandboxProfile, enforceProjectSandbox bool) capfile.CapFile {
 	scope := "project"
 	if project == "" {
 		scope = "user"
@@ -88,13 +154,14 @@ func CapMetaToCapFile(meta CapMeta, project string, defaultProfile SandboxProfil
 			}
 		}
 		sandbox := sm.Sandbox
-		if scope == "project" && scriptRunsUnsandboxed(sandbox, defaultProfile) {
-			// capfile.Parse and save_cap both refuse an unsandboxed script on a
-			// project-scoped cap, so exporting one would produce a file that can
-			// never come back (YM-230, E5). The row violates the rule; the file
-			// states the profile the rule demands, and the line says so. The check
-			// runs on the effective profile: a script without a sandbox line is
-			// unsandboxed exactly when the configured default is none.
+		if enforceProjectSandbox && scope == "project" && scriptRunsUnsandboxed(sandbox, defaultProfile) {
+			// While the lock is on, capfile.Parse and save_cap both refuse an
+			// unsandboxed script on a project-scoped cap, so exporting one would
+			// produce a file that can never come back (YM-230, E5). The row violates
+			// the rule; the file states the profile the rule demands, and the line
+			// says so. The check runs on the effective profile: a script without a
+			// sandbox line is unsandboxed exactly when the configured default is
+			// none. With the lock off a "none" is a decision, and it is written out.
 			log.Printf("[cap-export] %s: script %q: %q is not a sandboxed profile for a project-scoped cap, exporting standard", meta.Name, sm.Name, sandbox)
 			sandbox = "standard"
 		}
@@ -120,9 +187,27 @@ func CapMetaToCapFile(meta CapMeta, project string, defaultProfile SandboxProfil
 		Scope:       scope,
 		Tested:      meta.Tested,
 		AutoActive:  meta.AutoActive,
+		Expose:      meta.Expose,
+		Purpose:     meta.Purpose,
+		Preamble:    meta.Preamble,
+		Sections:    capSectionsFromMeta(meta.Sections),
 		Actions:     meta.Actions,
 		Scripts:     scripts,
 	}
+}
+
+// capSectionsFromMeta turns the stored section list back into the file's own
+// shape. The unmodelled bodies travel as they were stored — they have no field of
+// their own — and the modelled names carry only their place in the order.
+func capSectionsFromMeta(sections []CapSectionMeta) []capfile.Section {
+	if len(sections) == 0 {
+		return nil
+	}
+	out := make([]capfile.Section, len(sections))
+	for i, s := range sections {
+		out[i] = capfile.Section{Name: s.Name, Body: s.Body}
+	}
+	return out
 }
 
 // CapDDLLooker resolves the CREATE TABLE statements for a cap's data tables.
@@ -178,7 +263,17 @@ func logSafe(s string) string {
 	}, s)
 }
 
-func WriteCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, defaultProfile SandboxProfile) error {
+func WriteCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, defaultProfile SandboxProfile, enforceProjectSandbox bool) error {
+	return writeCapToDisk(meta, project, baseDir, ddl, defaultProfile, true, enforceProjectSandbox)
+}
+
+// writeCapToDisk is WriteCapToDisk with the export's answer to "is this the only
+// binding of that name". A name can be live in both the project-independent and a
+// project-bound row at once (YM-402), and one file cannot describe both: forcing the
+// file to follow either row would make the two rows flip its scope line on every
+// start and would overwrite the delivered body of a bundled cap that a project
+// copied. So the binding rule applies only to a name that has one owner.
+func writeCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, defaultProfile SandboxProfile, soleBinding, enforceProjectSandbox bool) error {
 	// A row can arrive through remember() instead of save_cap, so the writer checks
 	// the name itself: a traversal-shaped name would turn the join below into a path
 	// outside the caps dir (YM-353).
@@ -190,11 +285,15 @@ func WriteCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, def
 	if !filepath.IsAbs(baseDir) {
 		return fmt.Errorf("write cap %q: caps dir %q is not absolute", meta.Name, baseDir)
 	}
-	cf := CapMetaToCapFile(meta, project, defaultProfile)
+	cf := CapMetaToCapFile(meta, project, defaultProfile, enforceProjectSandbox)
 	if cf.Version == 0 {
 		cf.Version = 1
 	}
-	if cf.Purpose == "" {
+	// A row written before the purpose was stored has no text of its own, and the
+	// description is the only thing that can stand in for it. A file that DID carry
+	// a Purpose section (its order is recorded in the row) keeps whatever it said,
+	// even when that was nothing.
+	if cf.Purpose == "" && len(meta.Sections) == 0 {
 		cf.Purpose = cf.Description
 	}
 	if ddl != nil {
@@ -216,11 +315,28 @@ func WriteCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, def
 	// compare foreign content and the repair would change a foreign file. The read
 	// refuses it, and the write below refuses it again with the export's error
 	// (YM-359).
+	var diskData []byte
+	var diskCF *capfile.CapFile
+	var diskParseErr error
 	if data, err := capfile.ReadNoFollow(capPath); err == nil {
+		diskData = data
 		diskDigest := textutil.BodyDigest(data)
 		installedDigest, tracked := installedCapBody(baseDir, cf.Name)
 		vouched := tracked && installedDigest == diskDigest
-		diskCF, parseErr := capfile.Parse(data)
+		diskCF, diskParseErr = capfile.ParseWithOptions(data, capfile.Options{DefaultScope: "user", EnforceProjectSandbox: enforceProjectSandbox})
+		parseErr := diskParseErr
+		// A stale scope line silently undoes a move: the file is read back at the
+		// next start, and a user-scope body supersedes the project-bound row that
+		// was just written for it (YM-402's conversion path). The delivered-body
+		// gate below protects a body from being rolled back, not a binding from
+		// being outvoted, so a file whose scope disagrees with the row's binding is
+		// rewritten instead of kept. The cost is one conflict report at the next
+		// install, which is exactly the loud answer for a body that was edited on
+		// purpose.
+		bindingMismatch := soleBinding && parseErr == nil && (diskCF.Scope == "project") != (project != "")
+		if bindingMismatch {
+			log.Printf("WriteCapToDisk: %s: the file states scope %q while the row is bound to %q; the file is rewritten so the next import cannot undo the binding", cf.Name, diskCF.Scope, logSafe(project))
+		}
 		// Provenance decides before the counters. A vouched file is the body the installer
 		// delivered, and a clean row may not replace it: either the row's source is a LATER
 		// revision than the file (a bundle cut from the live body carries a lower number
@@ -232,17 +348,22 @@ func WriteCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, def
 		//
 		// A row that carries a repair is the other case: the repair is content the file
 		// does not have, and the export is the only way it reaches the disk.
-		if vouched && !capRowRepairedSinceImport(meta) && parseErr == nil && meta.ImportedVersion >= diskCF.Version {
+		if vouched && !bindingMismatch && !capRowRepairedSinceImport(meta) && parseErr == nil && meta.ImportedVersion >= diskCF.Version {
 			if meta.ImportedVersion > diskCF.Version {
 				// The step back is reported, never taken silently.
 				log.Printf("WriteCapToDisk: %s: keep the delivered body v%d, the row (v%d) was imported from v%d; the installer's body wins", cf.Name, diskCF.Version, cf.Version, meta.ImportedVersion)
+			} else if cf.Expose != diskCF.Expose {
+				// Equal revision, different answer. The delivered body stays (it is what
+				// the installation was given), and the next import therefore takes the
+				// file's answer — a published tool would vanish without a word.
+				log.Printf("WriteCapToDisk: %s: the delivered body states expose %q, the row states %q; the file keeps the body, so the next import takes the file's answer", cf.Name, diskCF.Expose, cf.Expose)
 			}
 			if chmodErr := capfile.RepairFileOwnerOnly(capPath); chmodErr != nil {
 				log.Printf("WriteCapToDisk: %s: repair mode: %v", cf.Name, chmodErr)
 			}
 			return nil
 		}
-		if parseErr == nil && diskCF.Version >= cf.Version {
+		if !bindingMismatch && parseErr == nil && diskCF.Version >= cf.Version {
 			log.Printf("WriteCapToDisk: skip %s (disk v%d >= db v%d)", cf.Name, diskCF.Version, cf.Version)
 			// The content is current, the mode may not be: a CAP.md exported before
 			// YM-346 carries 0644 and never passes through WriteFile again.
@@ -264,11 +385,106 @@ func WriteCapToDisk(meta CapMeta, project, baseDir string, ddl CapDDLLooker, def
 		}
 	}
 
+	// Last line of defence. The row that wins here may have no record of what the
+	// file says: a Purpose section, a section the parser does not model, a file that
+	// does not parse at all. The write goes ahead — that is the export's job — but
+	// the bytes it replaces are kept first, one file named after the revision it
+	// came from.
+	if capFileDropsContent(diskData, diskCF, diskParseErr, &cf) {
+		label := "unparsed"
+		if diskParseErr == nil && diskCF != nil {
+			label = fmt.Sprintf("v%d", diskCF.Version)
+		}
+		if err := capfile.WriteBackup(capPath, diskData, label); err != nil {
+			// Fail closed: the write would destroy text the row cannot bring back,
+			// and the copy is the only thing that would have kept it. The file and
+			// the row stay as they are, and the next start retries.
+			return fmt.Errorf("write cap %q: no backup before the rewrite: %w", cf.Name, err)
+		}
+		log.Printf("WriteCapToDisk: %s: the file holds text the row cannot reproduce (%s); kept as CAP.md.bak-%s before the rewrite", cf.Name, droppedContentParts(diskCF, diskParseErr, &cf), label)
+	}
+
 	return capfile.WriteFile(&cf, dir)
 }
 
+// capFileDropsContent reports whether writing next over the file would destroy
+// something the row cannot reproduce: the file does not parse, it states a Purpose
+// the row does not carry, or it holds a section (or a section order) the row has
+// no record of.
+func capFileDropsContent(diskData []byte, disk *capfile.CapFile, diskParseErr error, next *capfile.CapFile) bool {
+	if diskData == nil {
+		return false
+	}
+	if diskParseErr != nil || disk == nil {
+		return true
+	}
+	if strings.TrimSpace(disk.Purpose) != strings.TrimSpace(next.Purpose) ||
+		strings.TrimSpace(disk.Preamble) != strings.TrimSpace(next.Preamble) {
+		return true
+	}
+	if !capFileSectionsEqual(disk.Sections, next.Sections) {
+		return true
+	}
+	// A modelled section whose stored content is empty is written back as an empty
+	// heading when the row records it. The file's TEXT for it is not stored (the DDL
+	// is regenerated from the live schema), so a file that still carries some goes
+	// with the rewrite — that is what this backup keeps.
+	if sectionHasText(disk.Sections, "Database") && next.DatabaseSQL == "" {
+		return true
+	}
+	if sectionHasText(disk.Sections, "Actions") && len(next.Actions) == 0 {
+		return true
+	}
+	return false
+}
+
+func sectionHasText(sections []capfile.Section, name string) bool {
+	for _, s := range sections {
+		if s.Name == name && strings.TrimSpace(s.Body) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// droppedContentParts names what the backup is protecting, for the log line.
+func droppedContentParts(disk *capfile.CapFile, diskParseErr error, next *capfile.CapFile) string {
+	if diskParseErr != nil || disk == nil {
+		return "it does not parse"
+	}
+	var parts []string
+	if strings.TrimSpace(disk.Purpose) != strings.TrimSpace(next.Purpose) {
+		parts = append(parts, "## Purpose differs")
+	}
+	if strings.TrimSpace(disk.Preamble) != strings.TrimSpace(next.Preamble) {
+		parts = append(parts, "preamble differs")
+	}
+	if !capFileSectionsEqual(disk.Sections, next.Sections) {
+		parts = append(parts, "sections differ")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// capFileSectionsEqual compares two section lists: the names and their order, and
+// the body of every section Render does not rebuild from a field.
+func capFileSectionsEqual(a, b []capfile.Section) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name {
+			return false
+		}
+		if !capfile.IsModelledSection(a[i].Name) &&
+			strings.TrimRight(a[i].Body, "\n") != strings.TrimRight(b[i].Body, "\n") {
+			return false
+		}
+	}
+	return true
+}
+
 func SyncCapsFromDisk(h *Handler, userDir, projectDir string) {
-	caps, errs := capfile.ScanAll(userDir, projectDir)
+	caps, errs := capfile.ScanAllWithOptions(userDir, projectDir, h.projectSandboxLockEnforced())
 	for _, err := range errs {
 		log.Printf("[cap-sync] scan error: %v", err)
 	}
@@ -388,9 +604,11 @@ func storedScriptSandboxes(h *Handler) map[string]map[string]string {
 // inherit. YM-230 changed what an absent sandbox line means (it used to be none,
 // now it is the configured default), and these lines are the only trace of how
 // far that change reaches: one line per cap, plus a summary. A project-bound cap
-// whose effective profile is none is named as what it is: save_cap and the CAP.md
-// parser refuse that state, and the run paths refuse it too (YM-346), so the line
-// is the only signal that a stored row sits in it.
+// whose effective profile is none is named as what it is: with the sandbox lock
+// on, save_cap and the CAP.md parser refuse that state and the run paths refuse
+// it too (YM-346), so the line is the only signal that a stored row sits in it.
+// With the lock off the row is legal, and the line says so instead of claiming a
+// refusal that will not come.
 func logSandboxProfilesOnLoad(h *Handler) (inherited, unsandboxed int) {
 	learnings, err := h.store.GetActiveLearnings("cap", "", "", "", 0)
 	if err != nil {
@@ -398,6 +616,7 @@ func logSandboxProfilesOnLoad(h *Handler) (inherited, unsandboxed int) {
 		return 0, 0
 	}
 	inheritedDefault := h.configuredDefaultSandbox()
+	lockEnforced := h.projectSandboxLockEnforced()
 	for _, l := range learnings {
 		meta, err := ParseCapMeta(l.Context)
 		if err != nil {
@@ -413,11 +632,15 @@ func logSandboxProfilesOnLoad(h *Handler) (inherited, unsandboxed int) {
 			continue
 		}
 		if inheritedDefault == ProfileNone {
-			// Nothing moved for these scripts, but a project-bound cap in this
-			// state cannot be saved and is refused on the run paths.
+			// Nothing moved for these scripts, but the lock decides what happens to
+			// a project-bound cap in this state.
 			if capIsProjectBound(l.Project, meta) {
 				unsandboxed++
-				log.Printf("[cap-sandbox] cap %s: %d script(s) without a sandbox line resolve to none (default_sandbox_profile=none) while the cap is project-bound; save_cap and the run paths refuse it", meta.Name, withoutLine)
+				if lockEnforced {
+					log.Printf("[cap-sandbox] cap %s: %d script(s) without a sandbox line resolve to none (default_sandbox_profile=none) while the cap is project-bound; save_cap and the run paths refuse it", meta.Name, withoutLine)
+				} else {
+					log.Printf("[cap-sandbox] cap %s: %d script(s) without a sandbox line resolve to none (default_sandbox_profile=none) while the cap is project-bound; it runs unsandboxed (caps.enforce_project_sandbox=false)", meta.Name, withoutLine)
+				}
 			}
 			continue
 		}
@@ -445,6 +668,31 @@ func ExportAllCaps(h *Handler, baseDir string) {
 		return
 	}
 	var exported int
+	// A name that is live in both bindings has no single file to describe it, so the
+	// binding rule stays out of its way (see writeCapToDisk).
+	twoBindings := map[string]bool{}
+	for _, l := range learnings {
+		meta, err := ParseCapMeta(l.Context)
+		if err != nil {
+			continue
+		}
+		if _, seen := twoBindings[meta.Name]; seen {
+			continue
+		}
+		for _, other := range learnings {
+			if other.ID == l.ID {
+				continue
+			}
+			otherMeta, otherErr := ParseCapMeta(other.Context)
+			if otherErr != nil || otherMeta.Name != meta.Name {
+				continue
+			}
+			if (other.Project == "") != (l.Project == "") {
+				twoBindings[meta.Name] = true
+			}
+			break
+		}
+	}
 	for _, l := range learnings {
 		meta, err := ParseCapMeta(l.Context)
 		if err != nil {
@@ -456,7 +704,7 @@ func ExportAllCaps(h *Handler, baseDir string) {
 		if capfile.IsRetiredCap(meta.Name) {
 			continue
 		}
-		if err := WriteCapToDisk(meta, l.Project, baseDir, h.store, h.configuredDefaultSandbox()); err != nil {
+		if err := writeCapToDisk(meta, l.Project, baseDir, h.store, h.configuredDefaultSandbox(), !twoBindings[meta.Name], h.projectSandboxLockEnforced()); err != nil {
 			log.Printf("[cap-export] %s: %v", meta.Name, err)
 		} else {
 			exported++
@@ -477,7 +725,10 @@ func NewCapsDirWatcher() *CapsDirWatcher {
 	return &CapsDirWatcher{mtimes: make(map[string]time.Time), rejected: make(map[string]string)}
 }
 
-func (w *CapsDirWatcher) ScanChanged(dir string) []capfile.CapFile {
+// ScanChanged re-reads the changed CAP.md files below dir. enforceProjectSandbox
+// is the caller's answer to caps.enforce_project_sandbox — the handler's own
+// predicate, passed in per tick so the watcher keeps no second copy of it.
+func (w *CapsDirWatcher) ScanChanged(dir string, enforceProjectSandbox bool) []capfile.CapFile {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -518,7 +769,7 @@ func (w *CapsDirWatcher) ScanChanged(dir string) []capfile.CapFile {
 			continue
 		}
 		delete(w.rejected, capPath)
-		cf, err := capfile.Parse(data)
+		cf, err := capfile.ParseWithOptions(data, capfile.Options{DefaultScope: "user", EnforceProjectSandbox: enforceProjectSandbox})
 		if err != nil {
 			log.Printf("CapsDirWatcher: parse %s: %v", capPath, err)
 			continue

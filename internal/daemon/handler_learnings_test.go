@@ -1878,9 +1878,9 @@ func TestHandleRemember_UnratedSessionStaysAtZero(t *testing.T) {
 	}
 }
 
-// The fallbacks name whichever session wrote last, not the caller. Lending their
-// rating would push a foreign session's intensity (and its +30% emotionalBoost
-// in ComputeScore) onto a hand-written learning.
+// The global active session names whichever session wrote last, not the caller,
+// and is no identity source (Learning #129767). A learning written without a
+// session of its own therefore gets no rating from it either.
 func TestHandleRemember_SessionFallbackDoesNotLendIntensity(t *testing.T) {
 	h, s := mustHandler(t)
 	const foreign = "opencode:ses_OTHER_RATED"
@@ -1891,9 +1891,6 @@ func TestHandleRemember_SessionFallbackDoesNotLendIntensity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed sibling learning: %v", err)
 	}
-	h.activeSessionMu.Lock()
-	h.activeSessionID = foreign
-	h.activeSessionMu.Unlock()
 
 	resp := h.Handle(Request{Method: "remember", Params: map[string]any{
 		"text": "remember call without a session of its own", "category": "decision",
@@ -1906,8 +1903,8 @@ func TestHandleRemember_SessionFallbackDoesNotLendIntensity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if got.SessionID != foreign {
-		t.Errorf("SessionID = %q, want the fallback %q", got.SessionID, foreign)
+	if got.SessionID == foreign {
+		t.Errorf("SessionID = %q — the global active session is no identity, and stamping a learning with it names a foreign session", got.SessionID)
 	}
 	if got.EmotionalIntensity != 0 {
 		t.Errorf("EmotionalIntensity = %v — borrowed from a session the caller never proved", got.EmotionalIntensity)
@@ -1923,9 +1920,6 @@ func TestHandleRemember_SessionFallbackDoesNotLendIntensity(t *testing.T) {
 
 func TestHandleRemember_UsesCallerSessionNotActive(t *testing.T) {
 	h, s := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "opencode:ses_OTHER_ACTIVE"
-	h.activeSessionMu.Unlock()
 
 	resp := h.Handle(Request{Method: "remember", Params: map[string]any{
 		"text":          "session attribution: the caller's per-call session wins over the global active session",
@@ -1946,14 +1940,14 @@ func TestHandleRemember_UsesCallerSessionNotActive(t *testing.T) {
 	}
 }
 
-func TestHandleRemember_FallsBackToActiveSession(t *testing.T) {
+// The global active session is no identity source: a call without a session of
+// its own stores none, never the last session the daemon happened to see
+// (Learning #129767).
+func TestHandleRemember_DoesNotFallBackToActiveSession(t *testing.T) {
 	h, s := mustHandler(t)
-	h.activeSessionMu.Lock()
-	h.activeSessionID = "opencode:ses_ACTIVE_ONLY"
-	h.activeSessionMu.Unlock()
 
 	resp := h.Handle(Request{Method: "remember", Params: map[string]any{
-		"text":     "session attribution: without per-call context the active session stays the fallback",
+		"text":     "session attribution: without per-call context the global active session is still no identity",
 		"category": "decision",
 		"project":  attrYesmem,
 	}})
@@ -1964,8 +1958,8 @@ func TestHandleRemember_FallsBackToActiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if got.SessionID != "opencode:ses_ACTIVE_ONLY" {
-		t.Errorf("SessionID = %q, want the active-session fallback opencode:ses_ACTIVE_ONLY", got.SessionID)
+	if got.SessionID == "opencode:ses_ACTIVE_ONLY" {
+		t.Errorf("SessionID = %q — the global active session must not become the learning's session", got.SessionID)
 	}
 }
 

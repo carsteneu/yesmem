@@ -342,7 +342,8 @@ func TestLos34gAutoCorrectSkipsARefusedVerificationRun(t *testing.T) {
 	}
 	scripts := `[{"name":"run","kind":"handler","runtime":"bash","lang":"bash","body":` + jsonString(body) + `}]`
 	if resp := h.Handle(Request{Method: "save_cap", Params: map[string]any{
-		"name": "mask_cap", "description": "mask", "scripts": scripts,
+		"scope": "user",
+		"name":  "mask_cap", "description": "mask", "scripts": scripts,
 	}}); resp.Error != "" {
 		t.Fatalf("seed save_cap: %s", resp.Error)
 	}

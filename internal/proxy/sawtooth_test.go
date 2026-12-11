@@ -302,7 +302,7 @@ func TestSawtoothTrigger_FirstRequest(t *testing.T) {
 
 func TestSawtoothTrigger_TokenThreshold(t *testing.T) {
 	st := NewSawtoothTrigger(61*time.Minute, 180000, 80000)
-	st.UpdateAfterResponse("t1", 185000, 30) // above 180k
+	st.UpdateAfterResponse("t1", 185000, 30, false) // above 180k
 
 	reason := st.ShouldTrigger("t1", 100000, 0)
 	if reason != TriggerTokens {
@@ -312,7 +312,7 @@ func TestSawtoothTrigger_TokenThreshold(t *testing.T) {
 
 func TestSawtoothTrigger_BelowThreshold(t *testing.T) {
 	st := NewSawtoothTrigger(61*time.Minute, 180000, 80000)
-	st.UpdateAfterResponse("t1", 150000, 25) // below 180k
+	st.UpdateAfterResponse("t1", 150000, 25, false) // below 180k
 
 	reason := st.ShouldTrigger("t1", 100000, 0)
 	if reason != TriggerNone {
@@ -322,7 +322,7 @@ func TestSawtoothTrigger_BelowThreshold(t *testing.T) {
 
 func TestSawtoothTrigger_PauseDetection(t *testing.T) {
 	st := NewSawtoothTrigger(61*time.Minute, 180000, 80000)
-	st.UpdateAfterResponse("t1", 120000, 20) // above 100k min
+	st.UpdateAfterResponse("t1", 120000, 20, false) // above 100k min
 
 	// Backdate to simulate pause > 55 min
 	st.mu.Lock()
@@ -337,7 +337,7 @@ func TestSawtoothTrigger_PauseDetection(t *testing.T) {
 
 func TestSawtoothTrigger_PauseButTooFewTokens(t *testing.T) {
 	st := NewSawtoothTrigger(61*time.Minute, 180000, 80000)
-	st.UpdateAfterResponse("t1", 50000, 10) // below 100k min
+	st.UpdateAfterResponse("t1", 50000, 10, false) // below 100k min
 
 	// Backdate to simulate pause
 	st.mu.Lock()
@@ -361,7 +361,7 @@ func TestSawtoothTrigger_Emergency(t *testing.T) {
 
 func TestSawtoothTrigger_EmergencyOverridesTokens(t *testing.T) {
 	st := NewSawtoothTrigger(61*time.Minute, 180000, 80000)
-	st.UpdateAfterResponse("t1", 185000, 30)
+	st.UpdateAfterResponse("t1", 185000, 30, false)
 
 	// Both token threshold and emergency would fire — emergency takes precedence
 	reason := st.ShouldTrigger("t1", 195000, 0)
@@ -374,7 +374,7 @@ func TestSawtoothTrigger_EmergencyOverridesTokens(t *testing.T) {
 // false pause-triggered stub-cycles while the API cache is warm.
 func TestSawtoothTrigger_TouchPreventsParuseTrigger(t *testing.T) {
 	st := NewSawtoothTrigger(5*time.Minute, 180000, 80000)
-	st.UpdateAfterResponse("t1", 110000, 50)
+	st.UpdateAfterResponse("t1", 110000, 50, false)
 
 	// Backdate to simulate long gap (>5min)
 	st.mu.Lock()
@@ -405,7 +405,7 @@ func TestSawtoothTrigger_GetLastTokens(t *testing.T) {
 	if st.GetLastTokens("unknown") != 0 {
 		t.Error("unknown thread should return 0")
 	}
-	st.UpdateAfterResponse("t1", 123456, 15)
+	st.UpdateAfterResponse("t1", 123456, 15, false)
 	if st.GetLastTokens("t1") != 123456 {
 		t.Errorf("expected 123456, got %d", st.GetLastTokens("t1"))
 	}
@@ -420,7 +420,7 @@ func TestSawtoothTrigger_GetLastMessageCount(t *testing.T) {
 	}
 
 	// After response with 50 messages, 150k tokens
-	st.UpdateAfterResponse("t1", 150000, 50)
+	st.UpdateAfterResponse("t1", 150000, 50, false)
 	if got := st.GetLastMessageCount("t1"); got != 50 {
 		t.Fatalf("expected 50, got %d", got)
 	}

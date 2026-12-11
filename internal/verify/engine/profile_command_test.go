@@ -37,6 +37,51 @@ func TestPrepareProfileCommandAdmitsExactlyTheProjectCommand(t *testing.T) {
 	}
 }
 
+// A runner whose invocation carries a task-specific argument can never be
+// admitted by an exact entry: a Playwright run names the one spec under test, a
+// unittest run names one module. Without a placeholder such a project is
+// permanently unverifiable, however carefully it writes its profile.
+func TestPrepareProfileCommandAdmitsATrailingPlaceholder(t *testing.T) {
+	allowlist := []string{"go test"}
+	profile := []string{"node node_modules/@playwright/test/cli.js test *"}
+	spec := "node node_modules/@playwright/test/cli.js test -c tests/inhalte/playwright.config.mjs banner_design.spec.mjs"
+
+	argv, _, verdict := PrepareProfileCommand(spec, allowlist, profile)
+	if verdict != nil {
+		t.Fatalf("the profile's placeholder did not admit %q: %s", spec, verdict.Reason)
+	}
+	if strings.Join(argv, " ") != spec {
+		t.Errorf("argv = %v, want the invoked command's own tokens", argv)
+	}
+	// The placeholder stands for further tokens, and for none.
+	if _, _, refused := PrepareProfileCommand("node node_modules/@playwright/test/cli.js test",
+		allowlist, profile); refused != nil {
+		t.Errorf("the bare prefix was refused: %s", refused.Reason)
+	}
+
+	// The prefix is the guard: the tool stays the one the profile named.
+	for _, command := range []string{
+		"node ./attacker.js test",
+		"node node_modules/other/cli.js test spec.mjs",
+		"bash node_modules/@playwright/test/cli.js test spec.mjs",
+		"node node_modules/@playwright/test/cli.js run spec.mjs",
+	} {
+		if _, _, refused := PrepareProfileCommand(command, allowlist, profile); refused == nil {
+			t.Errorf("%q was admitted; the placeholder must only widen the argument list", command)
+		}
+	}
+}
+
+// A star inside a token is not a placeholder: only a token of its own at the end
+// of the entry widens the list, so a typo cannot become a wildcard.
+func TestProfilePlaceholderIsATokenOfItsOwn(t *testing.T) {
+	for _, entry := range []string{"go test --r*", "go test * --json", "go*"} {
+		if IsProfileCommand("go test --race", []string{entry}) {
+			t.Errorf("%q acted as a wildcard", entry)
+		}
+	}
+}
+
 // The refusal has to say what the profile would have accepted, or the agent
 // retries the same shape and spends another run.
 func TestPrepareProfileCommandNamesTheProfileEntry(t *testing.T) {
@@ -79,5 +124,21 @@ func TestPrepareProfileCommandWithoutAProfileIsTheOldGate(t *testing.T) {
 			t.Errorf("%q: profile gate and plain gate disagree (profile=%v, plain=%v)",
 				command, withProfile, plain)
 		}
+	}
+}
+
+// A refusal that names only the entries a project already wrote leaves the reader
+// where the run started: the runner it wants to call names its target in the
+// call, so no exact entry can ever match it. The refusal has to name the way out.
+func TestRefusalNamesThePlaceholder(t *testing.T) {
+	_, _, verdict := PrepareProfileCommand(
+		"node node_modules/@playwright/test/cli.js test tests/inhalte/banner.spec.mjs",
+		[]string{"go test"},
+		[]string{"python3 -m unittest discover -s tests"})
+	if verdict == nil {
+		t.Fatal("the runner call was admitted")
+	}
+	if !strings.Contains(verdict.Reason, ProfilePlaceholder) {
+		t.Errorf("the refusal does not name the placeholder: %q", verdict.Reason)
 	}
 }

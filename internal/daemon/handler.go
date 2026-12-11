@@ -164,6 +164,8 @@ type Handler struct {
 	agentMaxDepth               int                // max spawn depth — set by daemon from config
 	agentTokenBudget            int                // max tokens per agent — set by daemon from config
 	agentDefaultBackend         string             // default agent backend — set by daemon from config
+	agentDefaultModel           string             // model for spawns without one — set by daemon from config (agents.default_model)
+	agentEnforceModel           bool               // refuse non-default spawn models without override — set by daemon from config (agents.enforce_model)
 	agentPermissionKick         bool               // kick agents stuck in permission dialogs via double-Enter — set by daemon from config
 	agentPermissionKickDelay    time.Duration      // stream-idle before first kick — set by daemon from config
 	agentPermissionKickInterval time.Duration      // re-kick interval after first kick — set by daemon from config
@@ -171,6 +173,7 @@ type Handler struct {
 	disableAgentProcesses       bool               // test guard; production default remains false
 	defaultSandboxProfile       SandboxProfile     // default sandbox for scheduled jobs — set by daemon from config
 	sandboxDefaultSet           bool               // config carried a default_sandbox_profile (none is a valid value)
+	capsSandboxLockEnabled      bool               // refuse sandbox: none on project-bound caps — set by daemon from config (caps.enforce_project_sandbox)
 	proxyForwardPort            int                // proxy loopback port relayed into a 2.x sandbox — set by daemon from config (proxy.listen)
 	httpRPCAddr                 string             // HTTP API listen address for bun MCP polyfill (e.g. 127.0.0.1:9377)
 	httpAuthToken               string             // bearer token for HTTP API authentication
@@ -256,16 +259,8 @@ type Handler struct {
 	embedProcessMu sync.Mutex
 	embedProcess   *os.Process
 
-	// Active session tracking — set by proxy via set_active_session RPC
-	activeSessionMu sync.Mutex
-	opencodeBind    bindThrottle // on-demand opencode session binding (opencode_bind.go)
-	activeSessionID string
-
-	// Reporting of guessed identities (resolveActiveSessionFallback): one line
-	// per guess and window, so the last-writer-wins fallback stays visible
-	// without flooding the log on every request.
-	guessedSessionMu   sync.Mutex
-	guessedSessionLast map[string]time.Time
+	// on-demand opencode session binding (opencode_bind.go)
+	opencodeBind bindThrottle
 
 	// PID tracking for stdin injection (session_id → OS PID of claude process)
 	pidMapMu sync.Mutex
@@ -617,13 +612,6 @@ func (h *Handler) handleIdleTick(params map[string]any) Response {
 		}
 	}
 
-	// Track active session for remember() calls
-	if sessionID != "unknown" {
-		h.activeSessionMu.Lock()
-		h.activeSessionID = sessionID
-		h.activeSessionMu.Unlock()
-	}
-
 	h.idleMu.Lock()
 	defer h.idleMu.Unlock()
 
@@ -714,8 +702,13 @@ func (h *Handler) Handle(req Request) Response {
 		return h.handleGetLearnings(req.Params)
 	case "get_caps":
 		return h.handleGetCaps(req.Params)
+	case "get_cap_catalog":
+		// Internal: read by the caps MCP server to build its tool list.
+		return h.handleGetCapCatalog(req.Params)
 	case "save_cap":
 		return h.handleSaveCap(req.Params)
+	case "move_cap":
+		return h.handleMoveCap(req.Params)
 	case "register_caps":
 		return h.handleRegisterCaps(req.Params)
 	case "activate_cap":
@@ -1086,6 +1079,15 @@ func (h *Handler) handleLLMComplete(params map[string]any) Response {
 		return errorResponse("llm client not initialized — missing config or API key")
 	}
 
+	// A stored session id outlives its session. `opencode --session <gone>` exits
+	// 1 with an empty stderr, which reads like a provider fault and leaves the
+	// caller (a cap resuming its session) failing until someone clears the id by
+	// hand. Start fresh instead: continuity is worth less than an answer.
+	if provider == "opencode" && sessionID != "" && !opencodeSessionExists(sessionID) {
+		log.Printf("[llm_complete] session %s is unknown to opencode — starting a fresh one", sessionID)
+		sessionID = ""
+	}
+
 	// Track opencode session creation: before the call, record the latest
 	// session timestamp. After the call, check for a new one.
 	var beforeTS int64
@@ -1150,51 +1152,88 @@ func (h *Handler) handleLLMComplete(params map[string]any) Response {
 	return jsonResponse(resp)
 }
 
-// opencodeLatestSessionTS returns the max time_created from the opencode session table.
+// opencodeLatestSessionTS returns the newest session timestamp across the
+// session tables the installed opencode writes to.
 func opencodeLatestSessionTS() int64 {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		log.Printf("[opencode-session] home dir error: %v", err)
-		return 0
-	}
-	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := openOpencodeDB()
 	if err != nil {
 		log.Printf("[opencode-session] open error (latest): %v", err)
 		return 0
 	}
 	defer db.Close()
-	var ts int64
-	err = db.QueryRow("SELECT IFNULL(MAX(time_created),0) FROM session").Scan(&ts)
-	if err != nil {
-		log.Printf("[opencode-session] query/scan error (latest): %v", err)
-		return 0
+	var newest int64
+	for _, table := range opencodeSessionTables {
+		var ts int64
+		if err := db.QueryRow(fmt.Sprintf("SELECT IFNULL(MAX(time_created),0) FROM %s", table)).Scan(&ts); err != nil {
+			continue // table absent in this opencode generation
+		}
+		if ts > newest {
+			newest = ts
+		}
 	}
-	log.Printf("[opencode-session] latest TS: %d", ts)
-	return ts
+	log.Printf("[opencode-session] latest TS: %d", newest)
+	return newest
 }
 
-// opencodeSessionAfter returns the newest session ID created after the given timestamp.
+// opencodeSessionAfter returns the newest session ID created after the given
+// timestamp, looking in every session table the installed opencode may use.
 func opencodeSessionAfter(afterTS int64) string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		log.Printf("[opencode-session] home dir error: %v", err)
-		return ""
-	}
-	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := openOpencodeDB()
 	if err != nil {
 		log.Printf("[opencode-session] open error: %v", err)
 		return ""
 	}
 	defer db.Close()
 	var id string
-	err = db.QueryRow("SELECT id FROM session WHERE time_created > ? ORDER BY time_created DESC LIMIT 1", afterTS).Scan(&id)
-	if err != nil {
-		log.Printf("[opencode-session] query/scan error (afterTS=%d): %v", afterTS, err)
-		return ""
+	var newest int64
+	for _, table := range opencodeSessionTables {
+		var candidate string
+		var ts int64
+		// One row per table, then compare: a v1 database has no session_v2 and
+		// vice versa, and the newer row wins regardless of table order.
+		if err := db.QueryRow(fmt.Sprintf("SELECT id, time_created FROM %s WHERE time_created > ? ORDER BY time_created DESC LIMIT 1", table), afterTS).Scan(&candidate, &ts); err != nil {
+			continue
+		}
+		if ts > newest {
+			id, newest = candidate, ts
+		}
 	}
 	return id
+}
+
+func openOpencodeDB() (*sql.DB, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", filepath.Join(home, ".local", "share", "opencode", "opencode.db"))
+}
+
+// opencodeSessionExists reports whether the session is still in the opencode
+// store. It answers true when no session table can be read: an unrecognised
+// schema is not evidence that the session is gone, and dropping a live session
+// costs continuity on every call.
+func opencodeSessionExists(sessionID string) bool {
+	db, err := openOpencodeDB()
+	if err != nil {
+		return true
+	}
+	defer db.Close()
+	answered := false
+	for _, table := range opencodeSessionTables {
+		var one int
+		switch err := db.QueryRow(fmt.Sprintf("SELECT 1 FROM %s WHERE id = ? LIMIT 1", table), sessionID).Scan(&one); {
+		case err == nil:
+			return true
+		case err == sql.ErrNoRows:
+			answered = true // readable table, row absent
+		case strings.Contains(err.Error(), "no such table"):
+			// the other generation's schema
+		default:
+			return true
+		}
+	}
+	return !answered
 }
 
 func randomSessionID() string {

@@ -66,6 +66,10 @@ func (h *Handler) scheduleCreate(params map[string]any) Response {
 	intervalSeconds := intOr(params, "interval_seconds", 0)
 	model := stringOr(params, "model", "")
 	backend := stringOr(params, "backend", "")
+	// The section is recorded at creation, by the caller that knows which
+	// scratchpad section the job feeds. The prompt text is not a source: it gets
+	// reworded, and a resume decision must not hinge on a regex against it.
+	section := strings.TrimSpace(stringOr(params, "section", ""))
 	if backend != "" && !allowedAgentBackends[backend] {
 		return errorResponse(fmt.Sprintf("schedule create: backend %q is not supported (claude|codex|opencode)", backend))
 	}
@@ -146,7 +150,7 @@ func (h *Handler) scheduleCreate(params map[string]any) Response {
 		ID: id, Name: name, Cron: cron, Prompt: prompt, Enabled: enabled, Recurring: recurring, Mode: mode,
 		CapName: capName, ScriptName: scriptName, Project: project, AutoCorrect: autoCorrect, AllowedPorts: allowedPorts,
 		AllowedHosts: capfile.SplitHostList(allowedHosts),
-		Sandbox:      sandbox, IntervalSeconds: intervalSeconds, Model: model, Backend: backend,
+		Sandbox:      sandbox, IntervalSeconds: intervalSeconds, Model: model, Backend: backend, Section: section,
 	}
 
 	row := storage.ScheduledJobRow{
@@ -154,6 +158,7 @@ func (h *Handler) scheduleCreate(params map[string]any) Response {
 		CapName: capName, ScriptName: scriptName, Project: project, AutoCorrect: autoCorrect, AllowedPorts: allowedPorts,
 		AllowedHosts: allowedHosts,
 		Sandbox:      sandbox.String(), IntervalSeconds: intervalSeconds, Model: model, Backend: backend,
+		Section:   section,
 		CreatedAt: time.Now(),
 	}
 	// The row is written before the job enters the scheduler: a one-shot that fires
@@ -218,6 +223,7 @@ func (h *Handler) scheduleList(params map[string]any) Response {
 			"interval_seconds": j.IntervalSeconds,
 			"backend":          j.Backend,
 			"model":            j.Model,
+			"section":          j.Section,
 		}
 		if !j.LastRun.IsZero() {
 			entry["last_run"] = j.LastRun.Format(time.RFC3339)
@@ -490,6 +496,10 @@ func (h *Handler) executeAgent(job ScheduledJob) {
 		"work_dir": project,
 		"backend":  job.Backend,
 		"model":    job.Model,
+		// A job's model is operator configuration, like the respawn path:
+		// the machine default must not silently refuse every scheduled run
+		// (enforcement guards interactive spawns; jobs declare their model).
+		"model_override": true,
 	})
 	if resp.Error != "" {
 		// A refused spawn used to end as a log line only. The section is the one
@@ -783,8 +793,12 @@ func los35cEffectiveJobProfile(jobProfile SandboxProfile, scriptSandbox string) 
 // The caller passes the EFFECTIVE profile, because that is the decision the run
 // takes, and the binding of the row that supplied the script. Only a
 // project-bound cap is refused: a user-scoped cap may run unsandboxed, which is
-// exactly what save_cap allows.
+// exactly what save_cap allows. The whole check is off when
+// caps.enforce_project_sandbox is off.
 func (h *Handler) los35cRefuseUnsandboxedCapRun(capName string, profile SandboxProfile, projectBound bool) error {
+	if !h.projectSandboxLockEnforced() {
+		return nil
+	}
 	if capName == "" || profile != ProfileNone || !projectBound {
 		return nil
 	}

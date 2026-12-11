@@ -33,6 +33,18 @@ func (h *Handler) handleGetReplPatternSuggestion(params map[string]any) Response
 
 	result := map[string]any{}
 
+	// The caller states what it can act on. include_unmatched adds the uncovered
+	// rows (a shape no cap covers -> "build one"); unmatched_only leaves the
+	// covered rows out, so a caller whose hint cannot render them does not burn
+	// their suggested_at. Absent both, the historical active-cap filter applies —
+	// which is also what an older proxy sends.
+	scope := storage.ReplPatternActiveOnly
+	if unmatchedOnly, _ := params["unmatched_only"].(bool); unmatchedOnly {
+		scope = storage.ReplPatternUnmatchedOnly
+	} else if includeUnmatched, _ := params["include_unmatched"].(bool); includeUnmatched {
+		scope = storage.ReplPatternActiveOrUnmatched
+	}
+
 	var p *storage.ReplPatternObservation
 	var err error
 	if rawCaps, ok := params["active_caps"]; ok {
@@ -44,7 +56,7 @@ func (h *Handler) handleGetReplPatternSuggestion(params map[string]any) Response
 				}
 			}
 		}
-		p, err = h.store.GetReadyReplPatternSuggestionForActiveCaps(project, threshold, activeCaps)
+		p, err = h.store.GetReadyReplPatternSuggestionForActiveCaps(project, threshold, activeCaps, scope)
 	} else {
 		p, err = h.store.GetReadyReplPatternSuggestion(project, threshold)
 	}

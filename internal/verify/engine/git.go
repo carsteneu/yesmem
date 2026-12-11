@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -331,6 +332,48 @@ func MergeBase(repo, ref string) string {
 		return ""
 	}
 	return strings.TrimSpace(result.Stdout)
+}
+
+// Refs lists the branch refs of repo: local heads and remote branches. Tags are
+// left out — a tag can sit one commit behind HEAD and would read as a fork point.
+func Refs(repo string) []string {
+	if repo == "" {
+		return nil
+	}
+	ctx := &Ctx{Repo: repo}
+	result := ctx.Git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
+	if result.Code != 0 {
+		return nil
+	}
+	var refs []string
+	for _, line := range strings.Split(result.Stdout, "\n") {
+		name := strings.TrimSpace(line)
+		if name != "" {
+			refs = append(refs, name)
+		}
+	}
+	return refs
+}
+
+// Distance is the number of commits between base and HEAD, or -1 when git cannot
+// count them. A caller that has several candidate bases uses it to tell the line
+// the branch left from a line it never touched: the same branch read against a
+// distant ref yields a far larger number.
+func Distance(repo, base string) int {
+	if repo == "" || base == "" {
+		return -1
+	}
+	ctx := &Ctx{Repo: repo}
+	result := ctx.Git("rev-list", "--count", base+"..HEAD")
+	if result.Code != 0 {
+		return -1
+	}
+	count := strings.TrimSpace(result.Stdout)
+	value, err := strconv.Atoi(count)
+	if err != nil {
+		return -1
+	}
+	return value
 }
 
 // Head returns the commit the repository's working tree stands on, or "" when

@@ -24,6 +24,7 @@ User's session (setup only)
        ├─ DISPATCH   — yesmem_spawn_agent × ≤6 Bereichs-Agents (parallel TUI)
        ├─ MONITOR    — get_agent + scratchpad polling, stream_active as primary signal
        ├─ INTEGRATE  — cross-links, INDEX.md, citation audit, bibliography
+       ├─ DAEMON-VERIFY — yesmem verify-claims, accepted pre-check
        └─ DELIVER    — commit + scratchpad DONE
                 │
                 ▼
@@ -37,6 +38,7 @@ User's session (setup only)
          │           bash+curl+pdftotext for PDFs (webfetch cannot parse PDFs)
          ├─ VERIFY  — min 2 sources/file, every claim cited, conflicts dual
          ├─ COMMIT  — write files
+         ├─ DAEMON-VERIFY — yesmem verify-claims, accepted pre-check
          └─ DELIVER — scratchpad DONE + send_to orchestrator
 ```
 

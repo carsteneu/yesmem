@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,8 +19,31 @@ import (
 	"github.com/carsteneu/yesmem/internal/storage"
 )
 
-// resolveSessionID extracts session ID from params, falls back to pidMap lookup, then activeSessionID.
-// Note: activeSessionID fallback can be wrong with concurrent sessions — PID lookup is preferred.
+// callerIdentityUnknown is what a write path answers when the caller named no
+// session and no proven source identifies it. key is the parameter that would
+// identify the caller for this handler (session_id, thread_id, initiator) — the
+// remedy is always the caller's, so the error names the one that helps.
+func callerIdentityUnknown(key string) string {
+	return "caller identity unknown: pass " + key
+}
+
+// resolveSessionID is the one identity entry point for handlers. It answers with
+// an attributed identity only: the key the caller named, an id the MCP layer
+// attributed, or a PID or working directory that maps to an agent row (see
+// provenSessionID). The last-writer-wins state is never read — it names whichever
+// session touched the proxy last, and a caller handed that identity answers with,
+// and writes to, a foreign row (Learning #129767). "" means the caller is
+// unidentified and the handler decides what that allows.
+//
+// "Attributed" is the honest word, not "authenticated": the sources arrive over a
+// same-UID socket, so an explicit session id is the caller's own claim and the PID
+// and cwd proofs are evidence this process can check, not a credential. That
+// boundary is documented where it is enforced (daemon.broadcastSender,
+// channelInboxSession); this function does not widen it.
+func (h *Handler) resolveSessionID(params map[string]any, key string) string {
+	return h.provenSessionID(params, key)
+}
+
 // resolveSessionIDFromPID resolves a session ID from a caller PID using only
 // PID-proven sources: pidMap, PID file, and agent DB table. Never falls back
 // to global active-session state (active_session_opencode, activeSessionID)
@@ -62,23 +86,17 @@ func (h *Handler) sessionFromPIDMap(pid int) string {
 	return match
 }
 
-func (h *Handler) resolveSessionID(params map[string]any, key string) string {
-	if sid := h.provenSessionID(params, key); sid != "" {
-		return sid
-	}
-	return h.resolveActiveSessionFallback(params)
-}
-
 // provenSessionID resolves a session id only from evidence that identifies the
 // caller: a name it passed itself, an id the MCP layer attributed, or a PID or
 // working directory that maps to an agent row. It returns "" when the caller
 // cannot be identified.
 //
-// The distinction matters because resolveSessionID's remaining fallbacks are
-// last-writer-wins across every session on the machine. A caller that reaches
-// this point needs an identity it can be *held to* — a delivery that is skipped
-// or a session that is woken on a guessed identity is worse than admitting the
-// caller is unknown. The implicit ACK in handleSendTo relies on it too.
+// The distinction matters because the state it deliberately does not read
+// (active_session_opencode, activeSessionID) is last-writer-wins across every
+// session on the machine. A caller that reaches this point needs an identity its
+// write can be attributed to — a delivery that is skipped, or a session that is
+// woken on a guessed identity, is worse than admitting the caller is unknown. The
+// implicit ACK in handleSendTo relies on it too.
 func (h *Handler) provenSessionID(params map[string]any, key string) string {
 	if sid, ok := params[key].(string); ok && sid != "" {
 		return sid
@@ -113,67 +131,80 @@ func (h *Handler) provenSessionID(params map[string]any, key string) string {
 	if agent := h.agentByCallerCWD(params); agent != nil {
 		return agent.SessionID
 	}
+	if sid := h.sessionByCallerCWD(params); sid != "" {
+		return sid
+	}
 	return ""
 }
 
-// guessedSessionLogInterval bounds how often the same guessed identity is
-// reported. A fallback hit repeats on every request; one line per minute is
-// enough to find it in the log.
-const guessedSessionLogInterval = time.Minute
-
-// logGuessedSession names a session that was guessed rather than identified. The
-// fallback stays — refusing it would break every caller that passes no identity
-// at all — but a silent guess attributes the write to whichever session
-// registered last, so the guess and the missing carrier are reported instead of
-// happening invisibly (YM-307).
-func (h *Handler) logGuessedSession(params map[string]any, sessionID, source string) {
-	key := source + "=" + sessionID
-	h.guessedSessionMu.Lock()
-	if h.guessedSessionLast == nil {
-		h.guessedSessionLast = make(map[string]time.Time)
+// sessionByCallerCWD answers the question agentByCallerCWD leaves open: a plain
+// opencode session has no agent row, and under v2 the PID path cannot identify
+// it either (every session shares one `opencode serve`). A TUI orchestrator is
+// therefore unattributable through the agent path even though the session store
+// names it exactly.
+//
+// Only a UNIQUE root session in that directory counts. Two roots share a
+// worktree layout often enough that picking one would hand the call to a foreign
+// loop — the same tradeoff agentByCallerCWD documents, with the safe side taken
+// because this value is written as caller_session and decides where a spawned
+// agent's DONE messages and window go.
+//
+// Limitation: _cwd is what the caller reports, and under v2 the MCP child
+// inherits the shared service's directory. When that directory holds no single
+// root session this returns "" and the caller stays unidentified — the caller
+// should pass its session id explicitly.
+func (h *Handler) sessionByCallerCWD(params map[string]any) string {
+	if sa, _ := params["_source_agent"].(string); sa != "opencode" {
+		return ""
 	}
-	if last, ok := h.guessedSessionLast[key]; ok && time.Since(last) < guessedSessionLogInterval {
-		h.guessedSessionMu.Unlock()
-		return
+	cwd, _ := params["_cwd"].(string)
+	if cwd == "" {
+		return ""
 	}
-	h.guessedSessionLast[key] = time.Now()
-	h.guessedSessionMu.Unlock()
-
-	callerPID, _ := params["_caller_pid"].(float64)
-	log.Printf("[session] guessed identity %q from %s: the caller named no session_id, its _caller_pid %d identified no agent, and _cwd %q matched none",
-		sessionID, source, int(callerPID), stringOr(params, "_cwd", ""))
-}
-
-// resolveActiveSessionFallback is the last-writer-wins fallback of
-// resolveSessionID: the session the proxy or idle tick saw last. It is a guess,
-// not an identification, and it says so in the log.
-func (h *Handler) resolveActiveSessionFallback(params map[string]any) string {
-	h.activeSessionMu.Lock()
-	defer h.activeSessionMu.Unlock()
-	// OpenCode has no hooks — the proxy persists the active session on each request.
-	// Check this BEFORE activeSessionID to avoid returning a stale Claude Code session
-	// that was set by a proxy-health-check or other non-OpenCode caller.
-	if sa, _ := params["_source_agent"].(string); sa == "opencode" {
-		// The key is shared with codex, and _source_agent is caller-supplied, so
-		// the label alone does not make the value an opencode session (audit
-		// 16.10.2026, YM-328). The value is returned, not cached: h.activeSessionID
-		// is the global last-writer state, and writing it here would hand this
-		// session to every later caller without an identity of its own (YM-338).
-		if sid, err := h.store.GetProxyState("active_session_opencode"); err == nil && strings.HasPrefix(sid, "opencode:") {
-			h.logGuessedSession(params, sid, "active_session_opencode")
-			return sid
+	ctx, cancel := context.WithTimeout(context.Background(), sessionTableQueryTimeout)
+	defer cancel()
+	sessionIDs := opencodeRootSessionIDsInDirFn(ctx, cwd)
+	if len(sessionIDs) != 1 {
+		return ""
+	}
+	// A session that belongs to an agent row is answered by the agent path above,
+	// or not at all: a stopped agent and a non-opencode backend must not be
+	// revived through their directory.
+	if agents, err := h.store.AgentList(""); err == nil {
+		for i := range agents {
+			if agents[i].OpencodeSessionID == sessionIDs[0] {
+				return ""
+			}
 		}
 	}
-	if h.activeSessionID != "" {
-		h.logGuessedSession(params, h.activeSessionID, "activeSessionID")
-		return h.activeSessionID
+	logAttributedSession(sessionIDs[0], "_cwd", fmt.Sprintf("%q: the only root session there", cwd))
+	return sessionIDs[0]
+}
+
+// attributedSessionLogInterval bounds how often the same attribution is reported.
+// Resolution runs on every request, so a repeat of the same line says nothing new.
+const attributedSessionLogInterval = time.Minute
+
+// attributionLog throttles per session and source. Package-level on purpose: the
+// daemon log is process-wide, so the throttle is too.
+var attributionLog = struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}{last: map[string]time.Time{}}
+
+// logAttributedSession reports an identity that was attributed rather than named
+// by the caller. The paths that reach here run on every request; one line per
+// minute and attribution keeps it findable without flooding the log.
+func logAttributedSession(sessionID, source, detail string) {
+	key := source + "=" + sessionID
+	attributionLog.mu.Lock()
+	if last, seen := attributionLog.last[key]; seen && time.Since(last) < attributedSessionLogInterval {
+		attributionLog.mu.Unlock()
+		return
 	}
-	// No last resort from persisted state here: the branch above already reads
-	// active_session_opencode for the only caller it belongs to. The key can still
-	// hold a codex channel written by a version before YM-338 (register_pid no
-	// longer writes it for codex), and handing that to an unidentified caller would
-	// attribute its writes to a foreign session (audit 16.10.2026, YM-328).
-	return ""
+	attributionLog.last[key] = time.Now()
+	attributionLog.mu.Unlock()
+	log.Printf("[session] identified %q from %s: %s", sessionID, source, detail)
 }
 
 // callerPIDIsAgent reports whether the caller PID can stand for the caller,
@@ -295,6 +326,13 @@ func (h *Handler) agentByCallerCWD(params map[string]any) *storage.Agent {
 		}
 		match = a
 	}
+	// Attribution, not identification: it is the only match in this directory, and
+	// it is reported once per call so a misattribution stays findable in the log.
+	// The explicit per-call id and the PID path decide before this one; only a
+	// caller that brought neither reaches it.
+	if match != nil {
+		logAttributedSession(match.SessionID, "_cwd", fmt.Sprintf("%q: the only running agent's root session there", cwd))
+	}
 	return match
 }
 
@@ -311,8 +349,11 @@ func (h *Handler) handleStartDialog(params map[string]any) Response {
 	initiator := h.resolveSessionID(params, "initiator")
 	partner, _ := params["partner"].(string)
 	topic := stringOr(params, "topic", "")
-	if initiator == "" || partner == "" {
-		return errorResponse("initiator and partner required")
+	if initiator == "" {
+		return errorResponse(callerIdentityUnknown("initiator"))
+	}
+	if partner == "" {
+		return errorResponse("partner required")
 	}
 	id, err := h.store.StartDialog(initiator, partner, topic)
 	if err != nil {
@@ -370,16 +411,6 @@ func (h *Handler) handleSendTo(params map[string]any) Response {
 		log.Printf("[send_to] target %q resolved to %q", target, resolved)
 	}
 
-	// The delivery side of the DONE contract runs before anything is stored: a
-	// DONE payload leaves the daemon only when the verdict for exactly this report
-	// is already in the registry. Every other message pays one prefix test here and
-	// continues unchanged, because send_to is infrastructure first.
-	delivery := h.settleDONEDelivery(resolved, caller, content)
-	if delivery.held {
-		return delivery.response
-	}
-	content = delivery.content
-
 	// ACK-on-ACK prevention, and the implicit ack below, run on the identity the
 	// caller can be held to (implicitAckIdentity): both pair an inbox with the
 	// sender, so a guessed sender must not take part in either. With the global
@@ -388,7 +419,10 @@ func (h *Handler) handleSendTo(params map[string]any) Response {
 	// was stored — the daemon's status reports to the orchestrator among them
 	// (YM-194).
 	ackIdentity := h.implicitAckIdentity(params, sender, caller)
-	if ackIdentity != "" && h.store.IsAckOnAck(resolved, ackIdentity, msgType) {
+	// A DONE is a handover, never an echo: the loop guard must not take it. The
+	// payload still reaches the orchestrator with its verdict note, and the guard
+	// keeps its full reach for every other status message.
+	if ackIdentity != "" && !isDONEPayload(content) && h.store.IsAckOnAck(resolved, ackIdentity, msgType) {
 		sShort, tShort := ackIdentity, resolved
 		if len(sShort) > 8 {
 			sShort = sShort[:8]
@@ -399,6 +433,15 @@ func (h *Handler) handleSendTo(params map[string]any) Response {
 		log.Printf("[send_to] ACK-on-ACK dropped: %s→%s (type=%s)", sShort, tShort, msgType)
 		return jsonResponse(addSendWarning(map[string]any{"message_id": 0, "target": resolved, "ack_dropped": true}, warning))
 	}
+
+	// The delivery side of the DONE contract runs after the one guard that can drop a
+	// message, so a DONE is never annotated and then thrown away: the payload always
+	// leaves — with the line that backs it, or with the reason the verdict did not
+	// release it — and the sender reads that fact in the receipt. Every other message
+	// pays one prefix test here and continues unchanged, because send_to is
+	// infrastructure first.
+	delivery := h.settleDONEDelivery(resolved, caller, content)
+	content = delivery.content
 
 	// Implicit ack: when sender replies, mark their incoming messages as read.
 	// Must happen BEFORE insert — otherwise the new message gets marked too.
@@ -437,11 +480,18 @@ func (h *Handler) handleSendTo(params map[string]any) Response {
 		}
 	}
 
-	return jsonResponse(addSendWarning(map[string]any{
+	result := addSendWarning(map[string]any{
 		"message_id":    msgID,
 		"target":        resolved,
 		"delivered_via": string(outcome),
-	}, warning))
+	}, warning)
+	if delivery.withheld {
+		// The DONE left the daemon; the verdict on it did not. The sender reads both
+		// facts here, so it does not mistake the withheld judgement for a failed send.
+		result["withheld"] = true
+		result["notice"] = delivery.notice
+	}
+	return jsonResponse(result)
 }
 
 // addSendWarning attaches the undeliverable-target warning to a send_to
@@ -456,7 +506,7 @@ func addSendWarning(m map[string]any, warning string) map[string]any {
 func (h *Handler) handleCheckMessages(params map[string]any) Response {
 	sessionID := h.resolveSessionID(params, "session_id")
 	if sessionID == "" {
-		return errorResponse("session_id required")
+		return errorResponse(callerIdentityUnknown("session_id"))
 	}
 
 	dialog, err := h.store.GetActiveDialogForSession(sessionID)
@@ -611,7 +661,7 @@ func (h *Handler) handleMarkChannelRead(params map[string]any) Response {
 func (h *Handler) handleCheckInvitations(params map[string]any) Response {
 	sessionID := h.resolveSessionID(params, "session_id")
 	if sessionID == "" {
-		return errorResponse("session_id required")
+		return errorResponse(callerIdentityUnknown("session_id"))
 	}
 
 	dialog, err := h.store.CheckPendingInvitations(sessionID)
@@ -658,7 +708,7 @@ func (h *Handler) handleEndDialog(params map[string]any) Response {
 		}
 		dialogID = dialog.ID
 	} else {
-		return errorResponse("dialog_id or session_id required")
+		return errorResponse(callerIdentityUnknown("session_id"))
 	}
 
 	if err := h.store.UpdateDialogStatus(dialogID, "ended"); err != nil {
@@ -668,9 +718,8 @@ func (h *Handler) handleEndDialog(params map[string]any) Response {
 }
 
 // handleRegisterPID stores the OS PID of a Claude Code / OpenCode process for
-// MCP tool session resolution. Also updates activeSessionID so MCP tools can
-// resolve the sender. Non-Claude agents can pass source_agent to persist their
-// identity for briefing generation.
+// MCP tool session resolution. Non-Claude agents can pass source_agent to
+// persist their identity for briefing generation.
 func (h *Handler) handleRegisterPID(params map[string]any) Response {
 	sessionID, _ := params["session_id"].(string)
 	pid, _ := params["pid"].(float64)
@@ -690,11 +739,6 @@ func (h *Handler) handleRegisterPID(params map[string]any) Response {
 	h.pidMap[sessionID] = int(pid)
 	h.pidMapMu.Unlock()
 
-	// Keep activeSessionID in sync — MCP tools use this as fallback sender
-	h.activeSessionMu.Lock()
-	h.activeSessionID = sessionID
-	h.activeSessionMu.Unlock()
-
 	// Persist source_agent for non-Claude agents so briefings identify correctly
 	if sa, _ := params["source_agent"].(string); sa != "" {
 		_ = h.store.SetProxyState("source_agent:"+sessionID, sa)
@@ -707,8 +751,10 @@ func (h *Handler) handleRegisterPID(params map[string]any) Response {
 		pidFile := filepath.Join(pidDir, fmt.Sprintf("%d", int(pid)))
 		os.WriteFile(pidFile, []byte(sessionID+"\n"), 0644)
 	}
-	// Persist the active opencode session so resolveSessionID's fallback works
-	// after a restart. Only opencode: the key names the opencode channel, and a
+	// Persist the active opencode session for external inspection. Nothing in the
+	// daemon reads it any more — the last identity reader was removed with the
+	// last-writer-wins fallback (Learning #129767) — and the proxy writes the same
+	// key on each request. Only opencode: the key names the opencode channel, and a
 	// codex registration used to displace it (audit 16.10.2026, YM-338).
 	if sa, _ := params["source_agent"].(string); sa == "opencode" {
 		_ = h.store.SetProxyState("active_session_opencode", sessionID)

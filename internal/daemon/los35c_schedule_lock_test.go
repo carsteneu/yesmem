@@ -50,7 +50,7 @@ func los35cSeedCap(t *testing.T, h *Handler, name, project, scope, scriptSandbox
 }
 
 func TestLos35cScheduleCreateRefusesUnsandboxedProjectBoundCap(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	h.scheduler = newScheduler(nil, nil)
 	los35cSeedCap(t, h, "los35c_bound", "/home/u/proj", "project", "", "touch /nonexistent-should-not-run")
 
@@ -194,7 +194,7 @@ func TestLos35cScheduleCreateIgnoresTheCapForNonBashModes(t *testing.T) {
 // fire path has to refuse as well. The proof is the marker the script would
 // create: it must not exist, and the run has to land as an error record.
 func TestLos35cFireJobBashRefusesUnsandboxedProjectBoundCap(t *testing.T) {
-	h, _ := mustHandler(t)
+	h, _ := mustLockedHandler(t)
 	marker := filepath.Join(t.TempDir(), "ran")
 	los35cSeedCap(t, h, "los35c_bound", "/home/u/proj", "project", "", "touch "+marker)
 

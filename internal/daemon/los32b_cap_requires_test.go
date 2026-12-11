@@ -35,6 +35,7 @@ func los32bRequiresHas(requires []string, want string) bool {
 func TestHandleSaveCap_DetectsTheBashStoreCall(t *testing.T) {
 	h, s := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "bash_storing",
 		"description": "reads its input from cap_store",
 		"scripts":     los32bScriptsParam(t, "bash", "store '{\"op\":\"query\",\"table\":\"posts\"}'\n"),
@@ -57,6 +58,7 @@ func TestHandleSaveCap_DetectsTheBashStoreCall(t *testing.T) {
 func TestHandleSaveCap_DoesNotMistakeAWordForABashStoreCall(t *testing.T) {
 	h, s := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "bash_talking",
 		"description": "only mentions the primitive",
 		"scripts":     los32bScriptsParam(t, "bash", "echo \"restore the backup\"\nmy_store=1\n# store nothing\n"),
@@ -79,6 +81,7 @@ func TestHandleSaveCap_DoesNotMistakeAWordForABashStoreCall(t *testing.T) {
 func TestHandleSaveCap_KeepsTheDeclaredRequires(t *testing.T) {
 	h, s := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "declared",
 		"description": "declares its adapters",
 		"requires":    "file,web",
@@ -101,6 +104,7 @@ func TestHandleSaveCap_KeepsTheDeclaredRequires(t *testing.T) {
 func TestHandleSaveCap_DetectsReplAdaptersWithoutADeclaration(t *testing.T) {
 	h, s := mustHandler(t)
 	resp := h.handleSaveCap(map[string]any{
+		"scope":       "user",
 		"name":        "detected",
 		"description": "no declaration",
 		"scripts":     los32bScriptsParam(t, "repl", "async () => store(\"q\")"),

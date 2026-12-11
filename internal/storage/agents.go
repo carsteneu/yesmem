@@ -720,11 +720,15 @@ func (s *Store) AgentCloseIfCrashed(id, note string) (bool, error) {
 	return affected == 1, nil
 }
 
+// agentSelectColumns is the row shape scanAgentRow expects. The full list and
+// the orphan query both read through it, so the two cannot drift apart.
+const agentSelectColumns = `id, project, section, session_id, pid, sock_path, status, caller_session, error, heartbeat_at, progress, relay_count, depth, token_budget, retry_count, COALESCE(backend, 'claude') as backend, COALESCE(turns_used, 0), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), COALESCE(last_activity_at, ''), COALESCE(phase, 'idle'), created_at, stopped_at, restart_strategy, restart_count, max_restarts, liveness_ping_at, last_restart_at, COALESCE(proxy_thread_id, ''), COALESCE(codex_session_id, ''), COALESCE(opencode_session_id, ''), COALESCE(permission_kick, ''), COALESCE(model, ''), COALESCE(theme, ''), COALESCE(work_dir, ''), COALESCE(max_turns, 0)`
+
 // AgentList returns all agents, optionally filtered by project.
 func (s *Store) AgentList(project string) ([]Agent, error) {
 	var rows *sql.Rows
 	var err error
-	const q = `SELECT id, project, section, session_id, pid, sock_path, status, caller_session, error, heartbeat_at, progress, relay_count, depth, token_budget, retry_count, COALESCE(backend, 'claude') as backend, COALESCE(turns_used, 0), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), COALESCE(last_activity_at, ''), COALESCE(phase, 'idle'), created_at, stopped_at, restart_strategy, restart_count, max_restarts, liveness_ping_at, last_restart_at, COALESCE(proxy_thread_id, ''), COALESCE(codex_session_id, ''), COALESCE(opencode_session_id, ''), COALESCE(permission_kick, ''), COALESCE(model, ''), COALESCE(theme, ''), COALESCE(work_dir, ''), COALESCE(max_turns, 0) FROM agents`
+	const q = `SELECT ` + agentSelectColumns + ` FROM agents`
 	if project != "" {
 		rows, err = s.readerDB().Query(q+` WHERE project = ? ORDER BY created_at DESC`, project)
 	} else {
@@ -744,6 +748,37 @@ func (s *Store) AgentList(project string) ([]Agent, error) {
 		agents = append(agents, a)
 	}
 	return agents, rows.Err()
+}
+
+// OrphanedAgents returns the rows a restart left behind with a live session and
+// no process. The sweep writes the marker; nothing resumed them, which is why
+// this query exists. The marker is the only durable signal: progress is
+// rewritten by stop paths and update_agent, so it cannot carry the decision.
+func (s *Store) OrphanedAgents() ([]Agent, error) {
+	rows, err := s.readerDB().Query(`SELECT ` + agentSelectColumns + ` FROM agents
+		WHERE COALESCE(orphan_reattachable, 0) = 1 AND status = 'stopped'
+		ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var agents []Agent
+	for rows.Next() {
+		a, err := s.scanAgentRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		agents = append(agents, a)
+	}
+	return agents, rows.Err()
+}
+
+// ClearOrphanReattachable withdraws the marker once a resume worked. Leaving it
+// set would make a live agent look like a graveyard entry on the next start.
+func (s *Store) ClearOrphanReattachable(id string) error {
+	_, err := s.db.Exec(`UPDATE agents SET orphan_reattachable = 0 WHERE id = ?`, id)
+	return err
 }
 
 // AgentUpdateBySessionID updates fields on an agent matched by session_id instead of id.

@@ -31,6 +31,11 @@ type InitProof struct {
 	Sandboxed bool
 	Output    string
 	Reason    string
+	// Class names what kept the proof from judging the command. ClassEnvironment
+	// means the run never started or ran outside the sandbox, so its outcome is a
+	// gap in what the machine could provide; no class means the command answered,
+	// and a non-zero exit is a red suite.
+	Class Class
 }
 
 // InitResult is what one init did, in the order a reader needs it.
@@ -54,9 +59,12 @@ type InitOptions struct {
 	Repo string
 	// TmpDir holds the throwaway checkout of the proof run.
 	TmpDir string
-	// Base is the built-in language data a proposal starts from. Nil means the
-	// defaults.
-	Base []engine.Language
+	// Catalog is the language catalog init detects by. Empty means the built-in
+	// entries with the operator's catalog applied on top, read from DataDir.
+	Catalog []claimtypes.CatalogEntry
+	// DataDir locates the operator's catalog. It is ignored when Catalog is set.
+	// Empty means no operator catalog: the built-in entries alone.
+	DataDir string
 	// Budget bounds the whole init; zero means InitBudget.
 	Budget time.Duration
 	// Prove is the proof run. Nil means the sandboxed one. It is a seam for the
@@ -65,13 +73,15 @@ type InitOptions struct {
 }
 
 const (
-	// InitBudget bounds a whole init run.
-	InitBudget = 15 * time.Minute
-	// initProofTimeout bounds the one proof run. It is longer than the gate's
-	// per-command limit because a first run in a cold checkout compiles
-	// everything, and init is interactive: a human waits for it, the gate does
-	// not.
-	initProofTimeout = 10 * time.Minute
+	// InitBudget bounds a whole init run. It is the verifier's default run budget,
+	// not a second number: the proof run is the same kind of work as a
+	// verification and must not be cheaper to hang in.
+	InitBudget = DefaultBudget
+	// initProofTimeout bounds the one proof run. It is the gate's own per-command
+	// limit, plus a margin for the cold checkout: a proof that gives up earlier than
+	// the gate would refuse a command the gate accepts, and then the agent is sent
+	// to the orchestrator over a suite that would have passed.
+	initProofTimeout = engine.DefaultTestTimeout + 2*time.Minute
 	// maxManifestBytes bounds a manifest this init reads. A file larger than
 	// this is not a manifest, and reading it whole would be an unbounded read
 	// out of repository content.
@@ -113,18 +123,28 @@ func InitProfile(options InitOptions) (InitResult, error) {
 		return result, fmt.Errorf("%s cannot be checked: %v", claimtypes.ProfilePath, err)
 	}
 
-	base := options.Base
+	base := options.Catalog
 	if len(base) == 0 {
-		base = claimtypes.DefaultLanguages()
+		// The operator's catalog is the operator's state, so a broken entry in it
+		// is reported here and the run continues: init must not refuse to look at
+		// a project because a language entry elsewhere was mistyped.
+		loaded := claimtypes.LoadCatalog(options.DataDir)
+		base = loaded.Detectable()
+		result.Notes = append(result.Notes, loaded.Warnings...)
 	}
 	detections, notes := detectLanguages(options.Repo, base)
 	result.Detected = detections
 	result.Notes = append(result.Notes, notes...)
 	if len(detections) == 0 {
 		result.Notes = append(result.Notes, fmt.Sprintf(
-			"nothing was detected: no go.mod, no composer.json with vendor/bin/phpunit, "+
-				"no package.json with a test script, no pyproject.toml and no requirements.txt. "+
-				"Write %s by hand, for example:", claimtypes.ProfilePath))
+			"nothing was detected: none of %s exists in the checkout. Write %s by hand, for example:",
+			strings.Join(catalogManifests(base), ", "), claimtypes.ProfilePath))
+		if path := claimtypes.CatalogPath(options.DataDir); path != "" {
+			result.Notes = append(result.Notes, fmt.Sprintf(
+				"a language the catalog does not know is added as an entry in %s; "+
+					"a profile written by hand is proved with `yesmem verify-claims --prove` before it is committed.",
+				path))
+		}
 		return result, nil
 	}
 	if len(detections) > 1 {
@@ -143,27 +163,11 @@ func InitProfile(options InitOptions) (InitResult, error) {
 	chosen := detections[0]
 	proof := prove(chosen.Language)
 	result.Proven = &proof
-	switch {
-	case proof.Reason != "":
+	result.Notes = append(result.Notes, classifyProof(&proof)...)
+	if proof.Class == ClassEnvironment || proof.Exit != 0 {
 		result.Notes = append(result.Notes, fmt.Sprintf(
-			"the proof run of %q could not start: %s; nothing was written",
-			chosen.Language.TestCommand, proof.Reason))
-		return result, nil
-	case proof.Exit != 0:
-		result.Notes = append(result.Notes, fmt.Sprintf(
-			"the proof run of %q exited %d; nothing was written. The run happens in a clean clone of HEAD, "+
-				"so dependencies that are ignored or uncommitted (vendor/, node_modules/, .venv/) are not there. "+
-				"Fix the command, or write %s by hand.",
-			chosen.Language.TestCommand, proof.Exit, claimtypes.ProfilePath))
-		return result, nil
-	case !proof.Sandboxed:
-		// The write is where the invariant is decided: a pass outside the sandbox
-		// says nothing about the run the verifier will make, and a profile written
-		// from it would be trusted as if it had been proven.
-		result.Notes = append(result.Notes, fmt.Sprintf(
-			"the proof run of %q exited 0 but did not run in the sandbox; "+
-				"an unsandboxed pass proves nothing about the verifier's run, so nothing was written",
-			chosen.Language.TestCommand))
+			"nothing was written; a profile whose command was never proved is a guess. "+
+				"Fix the command, or write %s by hand.", claimtypes.ProfilePath))
 		return result, nil
 	}
 
@@ -175,108 +179,117 @@ func InitProfile(options InitOptions) (InitResult, error) {
 	return result, nil
 }
 
-// detectLanguages derives the proposal from the manifests, in a fixed order, and
-// says what it skipped and why.
+// detectLanguages derives the proposal from the catalog: every entry names the
+// manifests that make it a candidate and the files that have to be there before
+// its command can run, so detection is data like the language itself.
 //
-// The built-in entry is the proposal wherever one exists: it is the entry this
-// project's verifications already run with, so a profile written from it changes
-// nothing that was already proven. Only node has no built-in entry, and its
-// patterns are the ones its runner is named by.
-func detectLanguages(repo string, base []engine.Language) (detections []InitDetection, notes []string) {
-	if fileExists(filepath.Join(repo, "go.mod")) {
-		if language, ok := builtInNamed(base, "go"); ok {
-			detections = append(detections, InitDetection{Name: "go", Manifest: "go.mod", Language: language})
+// The entry is the proposal wherever the catalog knows one: it is the entry this
+// project's verifications run with, so a profile written from it changes nothing
+// that was already proven.
+func detectLanguages(repo string, catalog []claimtypes.CatalogEntry) (detections []InitDetection, notes []string) {
+	for _, entry := range catalog {
+		if entry.Detect == nil {
+			continue
 		}
-	}
-
-	if fileExists(filepath.Join(repo, "composer.json")) {
-		switch {
-		case !fileExists(filepath.Join(repo, "vendor", "bin", "phpunit")):
-			notes = append(notes, "php (composer.json): vendor/bin/phpunit is missing in the checkout, "+
-				"so the suite cannot run. Commit vendor/ (composer install) and run init again, "+
-				"or write the command by hand.")
-		default:
-			if language, ok := builtInNamed(base, "php"); ok {
-				detections = append(detections, InitDetection{Name: "php", Manifest: "composer.json", Language: language})
-			}
+		manifest := firstExisting(repo, entry.Detect.Files...)
+		if manifest == "" {
+			continue
 		}
-	}
-
-	if fileExists(filepath.Join(repo, "package.json")) {
-		script, problem := packageTestScript(filepath.Join(repo, "package.json"))
-		switch {
-		case problem != "":
-			notes = append(notes, "node (package.json): "+problem+"; nothing is proposed for it")
-		case script == "":
-			notes = append(notes, "node (package.json): no scripts.test, so there is no suite to prove. "+
-				"Add a test script, or write the command by hand.")
-		case strings.Contains(script, "no test specified"):
-			// npm writes this placeholder into every new package.json, and it
-			// exits non-zero by design: proposing "npm test" for it would write
-			// a profile that can only fail.
-			notes = append(notes, "node (package.json): scripts.test is npm's placeholder "+
-				"(\"no test specified\"), which is not a suite. Replace it, or write the command by hand.")
-		default:
-			detections = append(detections, InitDetection{Name: "node", Manifest: "package.json", Language: nodeLanguage()})
+		if note := missingRequirement(repo, entry, manifest); note != "" {
+			notes = append(notes, note)
+			continue
 		}
-	}
-
-	if manifest := firstExisting(repo, "pyproject.toml", "requirements.txt", "setup.py"); manifest != "" {
-		if language, ok := builtInNamed(base, "python"); ok {
-			detections = append(detections, InitDetection{Name: "python", Manifest: manifest, Language: language})
-		}
+		detections = append(detections, InitDetection{
+			Name:     entry.Language.Name,
+			Manifest: manifest,
+			Language: entry.Language,
+		})
 	}
 	return detections, notes
 }
 
-// nodeLanguage is the proposal for a package.json project. The test command is
-// npm's own door so the script under test is the project's, not one this init
-// picked. Coverage stays empty: which coverage tool a node project uses is not in
-// the manifest, and a guessed command would be a claim nobody made.
-func nodeLanguage() engine.Language {
-	return engine.Language{
-		Name:             "node",
-		Extensions:       []string{".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"},
-		TestFilePatterns: []string{`\.(?:test|spec)\.[cm]?[jt]sx?$`},
-		TestCommand:      "npm test",
-		BuildErrorPatterns: []string{
-			`(?m)^SyntaxError:`,
-			`(?i)\berror TS\d+:`,
-		},
+// missingRequirement names what the entry declares and the checkout does not
+// have. Proposing a command whose first run can only fail would write a profile
+// that is red by construction.
+func missingRequirement(repo string, entry claimtypes.CatalogEntry, manifest string) string {
+	for _, required := range entry.Detect.RequireFiles {
+		if fileExists(filepath.Join(repo, required)) {
+			continue
+		}
+		return fmt.Sprintf("%s (%s): %s is missing in the checkout, so the suite cannot run. "+
+			"Commit it (or install it) and run init again, or write the command by hand.",
+			entry.Language.Name, manifest, required)
 	}
+	probe := entry.Detect.RequireJSON
+	if probe == nil {
+		return ""
+	}
+	path := filepath.Join(repo, probe.File)
+	value, problem := jsonKeyValue(path, probe.Key)
+	switch {
+	case problem != "":
+		return fmt.Sprintf("%s (%s): %s %s; nothing is proposed for it",
+			entry.Language.Name, manifest, probe.File, problem)
+	case value == "":
+		return fmt.Sprintf("%s (%s): no %s, so there is no suite to prove. "+
+			"Add one, or write the command by hand.", entry.Language.Name, manifest, probe.Key)
+	}
+	for _, placeholder := range probe.Placeholders {
+		if strings.Contains(value, placeholder) {
+			return fmt.Sprintf("%s (%s): %s is a placeholder (%q), which is not a suite. "+
+				"Replace it, or write the command by hand.",
+				entry.Language.Name, manifest, probe.Key, value)
+		}
+	}
+	return ""
 }
 
-// packageTestScript reads scripts.test. A file this init cannot read is a
-// problem for the reader, not a reason to propose a command the file never named.
-func packageTestScript(path string) (script, problem string) {
+// catalogManifests lists the files the catalog detects by, in catalog order, for
+// the note that says nothing matched.
+func catalogManifests(catalog []claimtypes.CatalogEntry) []string {
+	var names []string
+	for _, entry := range catalog {
+		if entry.Detect == nil {
+			continue
+		}
+		names = append(names, entry.Detect.Files...)
+	}
+	return names
+}
+
+// jsonKeyValue reads a dotted key from a JSON manifest. A file this init cannot
+// read is a problem for the reader, not a reason to propose a command the file
+// never named.
+func jsonKeyValue(path, key string) (value, problem string) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", "the file cannot be read: " + err.Error()
+		return "", "cannot be read: " + err.Error()
 	}
 	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, maxManifestBytes+1))
 	if err != nil {
-		return "", "the file cannot be read: " + err.Error()
+		return "", "cannot be read: " + err.Error()
 	}
 	if len(data) > maxManifestBytes {
-		return "", fmt.Sprintf("the file is larger than %d bytes, which is not a manifest", maxManifestBytes)
+		return "", fmt.Sprintf("is larger than %d bytes, which is not a manifest", maxManifestBytes)
 	}
-	var manifest struct {
-		Scripts map[string]string `json:"scripts"`
-	}
+	var manifest map[string]any
 	if err := json.Unmarshal(data, &manifest); err != nil {
-		return "", "the file is not valid JSON: " + err.Error()
+		return "", "is not valid JSON: " + err.Error()
 	}
-	return strings.TrimSpace(manifest.Scripts["test"]), ""
-}
-
-func builtInNamed(languages []engine.Language, name string) (engine.Language, bool) {
-	for _, language := range languages {
-		if language.Name == name {
-			return language, true
+	var current any = manifest
+	for _, part := range strings.Split(key, ".") {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return "", ""
+		}
+		current, ok = object[part]
+		if !ok {
+			return "", ""
 		}
 	}
-	return engine.Language{}, false
+	text, _ := current.(string)
+	return strings.TrimSpace(text), ""
 }
 
 func fileExists(path string) bool {
@@ -291,6 +304,16 @@ func firstExisting(repo string, names ...string) string {
 		}
 	}
 	return ""
+}
+
+// verify-claims init / prove admit the command they are about to prove as an
+// entry of its own: the command comes from the operator's catalog or from the
+// project's profile, and the gate admits a profile entry beside the allowlist
+// (engine.PrepareProfileCommand). Refusing it here would send the operator to
+// commit a profile this mode called unproven while the gate accepts it.
+func prepareProofCommand(command string, allowlist []string) ([]string, *engine.Verdict) {
+	argv, _, problem := engine.PrepareProfileCommand(command, allowlist, []string{command})
+	return argv, problem
 }
 
 // proveInSandbox runs the proposal's test command once, in a throwaway checkout,
@@ -319,7 +342,7 @@ func proveInSandbox(repo, tmpDir string, language engine.Language, budget time.D
 		Deadline:  time.Now().Add(budget),
 		Languages: []engine.Language{language},
 	}
-	argv, _, problem := engine.PrepareCommand(language.TestCommand, ctx.Allowlist)
+	argv, problem := prepareProofCommand(language.TestCommand, ctx.Allowlist)
 	if problem != nil {
 		proof.Reason = problem.Reason
 		return proof

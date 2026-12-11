@@ -3,6 +3,7 @@ package capfile
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,12 +19,44 @@ type CapFile struct {
 	Scope       string // "user" | "project"
 	Tested      bool
 	AutoActive  bool
-	Purpose     string
+	// Expose names the client surface a cap is published on. Empty means the
+	// cap is reachable only through execute_cap and the scheduler; "tool" is
+	// the one value that publishes it as an MCP tool (yesmem_caps).
+	Expose  string
+	Purpose string
+	// Preamble is the text between the frontmatter and the first "## " header. The
+	// spec calls it content for the human reader and promises it is preserved; the
+	// export used to drop it because the parser only collected named sections.
+	Preamble    string
 	Scripts     []Script
 	DatabaseSQL string
 	Requires    []string
 	Actions     map[string]string
-	SourcePath  string
+	// Sections is every "## " block of the file in the order the file carried
+	// them. Only Purpose, Scripts, Database and Actions are modelled as fields;
+	// the rest survive verbatim, because a cap's documentation is written in the
+	// file and an export that regenerates the others deletes it (the reddit and
+	// telegram CAP.md lost their Purpose text exactly that way).
+	Sections   []Section
+	SourcePath string
+}
+
+// Section is one "## " block. Body is the raw text below the header, as read;
+// Render ignores it for the modelled names — those come from their fields, and
+// ## Database is regenerated from the live schema.
+type Section struct {
+	Name string
+	Body string
+}
+
+// IsModelledSection reports whether Render rebuilds this section from a field
+// instead of writing the text the file carried.
+func IsModelledSection(name string) bool {
+	switch name {
+	case "Purpose", "Scripts", "Database", "Actions":
+		return true
+	}
+	return false
 }
 
 type Script struct {
@@ -50,6 +83,7 @@ type frontmatter struct {
 	Requires    []string `yaml:"requires"`
 	Tested      bool     `yaml:"tested"`
 	AutoActive  bool     `yaml:"auto_active"`
+	Expose      string   `yaml:"expose"`
 }
 
 var (
@@ -104,19 +138,37 @@ func ValidateHost(host string) error {
 
 // Parse reads a CAP.md with the shareable scope default.
 func Parse(data []byte) (*CapFile, error) {
-	return ParseWithDefaultScope(data, "user")
+	return ParseWithOptions(data, Options{DefaultScope: "user"})
+}
+
+// Options carries the policies a caller resolves from configuration, so the
+// package stays free of a config dependency and every call site states which
+// policy it applies.
+type Options struct {
+	// DefaultScope is the scope a CAP.md without a scope field gets. It follows
+	// from the file's location; must be "user" or "project".
+	DefaultScope string
+	// EnforceProjectSandbox refuses a sandbox: none script on a project-scoped
+	// CAP.md (config caps.enforce_project_sandbox). Off by default.
+	EnforceProjectSandbox bool
 }
 
 // ParseWithDefaultScope is Parse with an explicit default for a CAP.md that
 // omits the scope field. The scope is part of the file's location, so the
 // scanner passes "project" for the project directory — a scope-less file there
-// is project-bound, and the sandbox lock below applies to it.
+// is project-bound.
 //
 // defaultScope must be "user" or "project"; anything else is refused rather
-// than stored, because an unknown default would silently reopen the gap this
-// parameter exists to close (a scope-less file below the project directory
-// loading project-agnostic).
+// than stored, because an unknown default would load a scope-less file below
+// the project directory project-agnostic.
 func ParseWithDefaultScope(data []byte, defaultScope string) (*CapFile, error) {
+	return ParseWithOptions(data, Options{DefaultScope: defaultScope})
+}
+
+// ParseWithOptions is Parse with the caller's policies: the default scope for a
+// file that omits one, and whether the project-scope sandbox lock applies.
+func ParseWithOptions(data []byte, opts Options) (*CapFile, error) {
+	defaultScope := opts.DefaultScope
 	if defaultScope != "user" && defaultScope != "project" {
 		return nil, fmt.Errorf("default scope must be user or project, got %q", defaultScope)
 	}
@@ -154,13 +206,23 @@ func ParseWithDefaultScope(data []byte, defaultScope string) (*CapFile, error) {
 	if meta.Scope != "user" && meta.Scope != "project" {
 		return nil, fmt.Errorf("frontmatter: scope %q must be user or project", meta.Scope)
 	}
+	// Publishing a cap as a tool is an explicit act with exactly one value.
+	// An unknown value must not read as "not published": that would hide the
+	// typo behind the default and the cap would stay unreachable on purpose.
+	if meta.Expose != "" && meta.Expose != "tool" {
+		return nil, fmt.Errorf("frontmatter: expose %q must be tool", meta.Expose)
+	}
 
-	sections, err := parseSections(body)
+	sections, preamble, err := parseSections(body)
 	if err != nil {
 		return nil, err
 	}
+	byName := make(map[string]string, len(sections))
+	for _, s := range sections {
+		byName[s.Name] = s.Body
+	}
 
-	scriptsRaw, ok := sections["Scripts"]
+	scriptsRaw, ok := byName["Scripts"]
 	if !ok {
 		return nil, fmt.Errorf("Scripts section missing")
 	}
@@ -176,7 +238,7 @@ func ParseWithDefaultScope(data []byte, defaultScope string) (*CapFile, error) {
 	}
 
 	var dbSQL string
-	if dbContent, ok := sections["Database"]; ok && strings.TrimSpace(dbContent) != "" {
+	if dbContent, ok := byName["Database"]; ok && strings.TrimSpace(dbContent) != "" {
 		dbSQL, _, _, err = extractFirstCodeBlock(dbContent)
 		if err != nil {
 			return nil, fmt.Errorf("Database section: %w", err)
@@ -193,10 +255,10 @@ func ParseWithDefaultScope(data []byte, defaultScope string) (*CapFile, error) {
 		requires = detectRequiresFromScripts(scripts)
 	}
 
-	if meta.Scope == "project" {
+	if opts.EnforceProjectSandbox && meta.Scope == "project" {
 		for _, sc := range scripts {
 			if sc.Sandbox == "none" {
-				// sc.Name included directly — this error returns from Parse(), not via parseScriptsSection's flush wrapper.
+				// sc.Name included directly — this error returns from ParseWithOptions, not via parseScriptsSection's flush wrapper.
 				return nil, fmt.Errorf("script %q: sandbox=none not allowed on scope=project caps (use scope=user)", sc.Name)
 			}
 		}
@@ -210,11 +272,14 @@ func ParseWithDefaultScope(data []byte, defaultScope string) (*CapFile, error) {
 		Scope:       meta.Scope,
 		Tested:      meta.Tested,
 		AutoActive:  meta.AutoActive,
-		Purpose:     strings.TrimSpace(sections["Purpose"]),
+		Expose:      meta.Expose,
+		Purpose:     strings.TrimSpace(byName["Purpose"]),
+		Preamble:    strings.TrimSpace(preamble),
 		Scripts:     scripts,
 		DatabaseSQL: dbSQL,
 		Requires:    requires,
-		Actions:     parseActions(sections["Actions"]),
+		Actions:     parseActions(byName["Actions"]),
+		Sections:    sections,
 	}, nil
 }
 
@@ -233,30 +298,44 @@ func splitFrontmatter(data []byte) (string, string, error) {
 	return fm, body, nil
 }
 
-func parseSections(body string) (map[string]string, error) {
-	sections := map[string]string{}
-	lines := strings.Split(body, "\n")
-	var currentSection string
+// parseSections splits the body into its "## " blocks, in file order. The list
+// (not a map) is what makes an export reproducible: a section the parser does not
+// model keeps its place and its text, and a name that occurs twice stays visible
+// instead of being folded away.
+//
+// The text before the first header is returned separately: it belongs to the
+// document, not to any section, and dropping it silently deleted whatever a human
+// had written there.
+func parseSections(body string) ([]Section, string, error) {
+	var sections []Section
+	var preamble strings.Builder
+	var current *Section
 	var buf strings.Builder
 
-	for _, line := range lines {
+	flush := func() {
+		if current != nil {
+			current.Body = buf.String()
+			sections = append(sections, *current)
+		}
+	}
+
+	for _, line := range strings.Split(body, "\n") {
 		if strings.HasPrefix(line, "## ") {
-			if currentSection != "" {
-				sections[currentSection] = buf.String()
-			}
-			currentSection = strings.TrimSpace(strings.TrimPrefix(line, "## "))
+			flush()
+			current = &Section{Name: strings.TrimSpace(strings.TrimPrefix(line, "## "))}
 			buf.Reset()
 			continue
 		}
-		if currentSection != "" {
+		if current != nil {
 			buf.WriteString(line)
 			buf.WriteByte('\n')
+			continue
 		}
+		preamble.WriteString(line)
+		preamble.WriteByte('\n')
 	}
-	if currentSection != "" {
-		sections[currentSection] = buf.String()
-	}
-	return sections, nil
+	flush()
+	return sections, preamble.String(), nil
 }
 
 func parseScriptsSection(content string) ([]Script, error) {
@@ -541,14 +620,65 @@ func detectRequiresFromScripts(scripts []Script) []string {
 }
 
 // DeriveSchema extracts a JSON Schema from a JavaScript function signature.
+// A default literal names the parameter's type; a parameter without a default is
+// required. An MCP client builds its tool call from exactly these two facts, so a
+// schema that names neither leaves the model guessing.
 func DeriveSchema(script string) string {
 	m := paramPattern.FindStringSubmatch(script)
 	if m == nil {
 		return "{}"
 	}
-	params := strings.Split(m[1], ",")
+	params := splitSignatureParams(m[1])
 	props := map[string]any{}
+	required := []string{}
 	for _, p := range params {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		parts := strings.SplitN(p, "=", 2)
+		name := strings.TrimSpace(parts[0])
+		if name == "" {
+			continue
+		}
+		prop := map[string]any{}
+		if len(parts) == 2 {
+			applyParamDefault(prop, strings.TrimSpace(parts[1]))
+		} else {
+			required = append(required, name)
+		}
+		props[name] = prop
+	}
+	if len(props) == 0 {
+		return "{}"
+	}
+	schema := map[string]any{
+		"type":       "object",
+		"properties": props,
+		"required":   required,
+	}
+	out, err := json.Marshal(schema)
+	if err != nil {
+		// Unreachable with the literals applyParamDefault admits, but an empty
+		// string would be a schema no caller can read.
+		return "{}"
+	}
+	return string(out)
+}
+
+// deriveSchemaBeforeTypes is the derivation older binaries applied: a default became
+// the property's value, with no type and no required list. It exists only to
+// recognise a schema that was auto-derived back then. A row written by such a binary
+// carries that string; comparing it against today's derivation alone would make
+// Render emit a schema: line the CAP.md never had — and pin the weaker derivation
+// into the file for good.
+func deriveSchemaBeforeTypes(script string) string {
+	m := paramPattern.FindStringSubmatch(script)
+	if m == nil {
+		return "{}"
+	}
+	props := map[string]any{}
+	for _, p := range strings.Split(m[1], ",") {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
@@ -575,6 +705,104 @@ func DeriveSchema(script string) string {
 	}
 	out, _ := json.Marshal(schema)
 	return string(out)
+}
+
+// splitSignatureParams splits a destructuring list on the commas that separate
+// parameters — not on the commas inside a string, array or object default. A
+// naive split turned `{tags = [1, 2]}` into a second parameter named "2]", and
+// since a parameter without a default is required, that phantom landed in the
+// schema a client validates against.
+func splitSignatureParams(list string) []string {
+	var parts []string
+	var current strings.Builder
+	depth := 0
+	var quote rune
+	escaped := false
+
+	for _, r := range list {
+		switch {
+		case quote != 0:
+			if escaped {
+				escaped = false
+			} else if r == '\\' {
+				escaped = true
+			} else if r == quote {
+				quote = 0
+			}
+		case r == '\'' || r == '"' || r == '`':
+			quote = r
+		case r == '(' || r == '[' || r == '{':
+			depth++
+		case r == ')' || r == ']' || r == '}':
+			if depth > 0 {
+				depth--
+			}
+		case r == ',' && depth == 0:
+			parts = append(parts, current.String())
+			current.Reset()
+			continue
+		}
+		current.WriteRune(r)
+	}
+	parts = append(parts, current.String())
+	return parts
+}
+
+// applyParamDefault reads a JS default literal into the property: the literal's
+// kind is the property type, its value the default. A default the deriver cannot
+// read (an expression, a reference to another binding) keeps its raw text and
+// claims no type — a guess would be worse than the omission.
+func applyParamDefault(prop map[string]any, defStr string) {
+	if defStr == "" {
+		return
+	}
+	switch defStr {
+	case "true", "false":
+		prop["type"] = "boolean"
+		prop["default"] = defStr == "true"
+		return
+	}
+	if v, err := strconv.Atoi(defStr); err == nil {
+		prop["type"] = "integer"
+		prop["default"] = v
+		return
+	}
+	if v, err := strconv.ParseFloat(defStr, 64); err == nil && !math.IsInf(v, 0) && !math.IsNaN(v) {
+		prop["type"] = "number"
+		prop["default"] = v
+		return
+	}
+	if unquoted, ok := unquoteJSLiteral(defStr); ok {
+		prop["type"] = "string"
+		prop["default"] = unquoted
+		return
+	}
+	prop["default"] = defStr
+}
+
+// unquoteJSLiteral unwraps a single- or double-quoted string literal. Both quote
+// styles occur in cap scripts, and a JSON schema default has to be the string
+// itself, not the source text that produced it.
+func unquoteJSLiteral(s string) (string, bool) {
+	if len(s) < 2 {
+		return "", false
+	}
+	switch s[0] {
+	case '"':
+		if v, err := strconv.Unquote(s); err == nil {
+			return v, true
+		}
+		return "", false
+	case '\'':
+		if s[len(s)-1] != '\'' {
+			return "", false
+		}
+		inner := s[1 : len(s)-1]
+		inner = strings.ReplaceAll(inner, `\'`, `'`)
+		inner = strings.ReplaceAll(inner, `\\`, `\`)
+		return inner, true
+	}
+	return "", false
 }
 
 func parseActions(raw string) map[string]string {

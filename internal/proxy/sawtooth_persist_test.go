@@ -18,7 +18,7 @@ func TestSawtoothTrigger_PersistOnUpdate(t *testing.T) {
 	st := NewSawtoothTrigger(5*time.Minute, 200000, 100000)
 	st.SetPersistFunc(persistFn)
 
-	st.UpdateAfterResponse("thread-abc", 150000, 42)
+	st.UpdateAfterResponse("thread-abc", 150000, 42, false)
 
 	// Should have persisted tokens and message count
 	if persisted == nil {
@@ -63,7 +63,7 @@ func TestSawtoothTrigger_NoPersistWithoutCallback(t *testing.T) {
 	// Without SetPersistFunc, UpdateAfterResponse should still work
 	st := NewSawtoothTrigger(5*time.Minute, 200000, 100000)
 
-	st.UpdateAfterResponse("thread-1", 100000, 20)
+	st.UpdateAfterResponse("thread-1", 100000, 20, false)
 
 	tokens := st.GetLastTokens("thread-1")
 	if tokens != 100000 {
@@ -94,7 +94,7 @@ func TestSawtoothTrigger_InMemoryOverridesDB(t *testing.T) {
 	st.SetLoadFunc(loadFn)
 
 	// Set in-memory value via UpdateAfterResponse
-	st.UpdateAfterResponse("thread-1", 150000, 40)
+	st.UpdateAfterResponse("thread-1", 150000, 40, false)
 
 	// Should return in-memory value, not DB value
 	tokens := st.GetLastTokens("thread-1")

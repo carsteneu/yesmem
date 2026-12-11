@@ -213,6 +213,39 @@ func MigrateConfig(path string) (int, error) {
 		added++
 	}
 
+	// ━━ agents section: default_model and enforce_model ━━
+	// spawn_agent model defaulting/enforcement (2026-12-10): both keys are
+	// schema keys since then, so an older config that enables them must have
+	// them present — ensureSectionKeys adds only the missing ones.
+	if strings.Contains(content, "agents:") {
+		var n int
+		content, n = ensureSectionKeys(content, "agents:", []sectionEntry{
+			{key: "default_model", comment: "Model for spawned agents that pass no model. Empty = backend CLI default.", value: `""`},
+			{key: "enforce_model", comment: "Refuse spawn models differing from default_model unless model_override=true.", value: "false"},
+		})
+		added += n
+	}
+
+	// ━━ done_verify section: budget and max_budget ━━
+	// A config that yaml.Marshal wrote nests with four spaces, so the keys have to
+	// arrive at the section's own indent and be looked up inside that section: a
+	// hardcoded "  budget:" misses the first, and a 'budget:' in another section
+	// would suppress the second.
+	if strings.Contains(content, "done_verify:") {
+		var n int
+		// The old template wrote 5m, which is shorter than one command may run: that
+		// value is the reported defect, not an operator's decision, so the migration
+		// lifts it to the default. A value an operator chose above the old default is
+		// left alone below.
+		content, n = raiseLegacyVerifyBudget(content)
+		added += n
+		content, n = ensureSectionKeys(content, "done_verify:", []sectionEntry{
+			{key: "budget", comment: "Run budget of one verification. A cold suite does not fit a few minutes.", value: "20m"},
+			{key: "max_budget", comment: "Ceiling a project's own budget: declaration may reach.", value: "45m"},
+		})
+		added += n
+	}
+
 	// ━━ exclude_projects (top-level) ━━
 	if !strings.Contains(content, "exclude_projects:") {
 		user := os.Getenv("USER")
@@ -248,6 +281,17 @@ caps_dir: ""
 # --- Sandbox ---
 # Default sandbox profile for spawned agents.
 default_sandbox_profile: ""
+`)
+		added++
+	}
+	if !strings.Contains(content, "caps:") {
+		content = appendToEnd(content, `
+# --- Caps ---
+# Enforce the sandbox lock for project-bound caps: refuse sandbox: none in the
+# CAP.md parser, save_cap, move_cap and the run paths. Off = a project cap may
+# run unsandboxed. Takes effect on the next daemon start.
+caps:
+  enforce_project_sandbox: false
 `)
 		added++
 	}
@@ -338,6 +382,14 @@ http:
 		return 0, nil
 	}
 
+	// Validate before writing: a migration that leaves a document its own reader
+	// rejects costs the operator every setting in the file, because Config.Load
+	// falls back to its defaults on a parse error. An insertion bug is then an
+	// error here, not a silent reset of the machine.
+	if err := yaml.Unmarshal([]byte(content), &Config{}); err != nil {
+		return 0, fmt.Errorf("the migrated config does not parse (%w); the file was left unchanged", err)
+	}
+
 	if err := backupFile(path); err != nil {
 		return 0, fmt.Errorf("backup config: %w", err)
 	}
@@ -349,6 +401,130 @@ http:
 	}
 
 	return added, nil
+}
+
+// raiseLegacyVerifyBudget lifts the budget the old setup template wrote (5m) to the
+// current default. 5m is shorter than one command of the run may take
+// (engine.DefaultTestTimeout, 15m), so it is the defect the budget rework names and
+// not a decision: an operator who chose any other value keeps it.
+func raiseLegacyVerifyBudget(content string) (string, int) {
+	lines := strings.Split(content, "\n")
+	inSection := false
+	sectionIndent := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inSection {
+			if name, rest, found := strings.Cut(trimmed, ":"); found && name+":" == "done_verify:" {
+				tail := strings.TrimSpace(rest)
+				if tail == "" || strings.HasPrefix(tail, "#") {
+					inSection = true
+					sectionIndent = len(line) - len(strings.TrimLeft(line, " \t"))
+				}
+			}
+			continue
+		}
+		if len(trimmed) == 0 || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent <= sectionIndent {
+			break
+		}
+		if key, value, found := strings.Cut(trimmed, ":"); found && key == "budget" {
+			if strings.TrimSpace(strings.TrimSuffix(value, "\r")) != "5m" {
+				return content, 0
+			}
+			// Keep the line ending: a CRLF config must not come back with one mixed
+			// line, and the write-time validation parses either way.
+			ending := ""
+			if strings.HasSuffix(line, "\r") {
+				ending = "\r"
+			}
+			lines[i] = line[:indent] + "budget: 20m" + ending
+			return strings.Join(lines, "\n"), 1
+		}
+	}
+	return content, 0
+}
+
+// sectionEntry is one key a migration owes a section: a value and, when it helps
+// the reader, the comment line above it.
+type sectionEntry struct {
+	key     string
+	comment string
+	value   string
+}
+
+// ensureSectionKeys appends the entries a section is missing, at that section's
+// own key indentation, and returns the number of keys it added.
+//
+// The indentation is the point: a config written by yaml.Marshal nests with four
+// spaces, and a two-space insertion would mix indentation inside one mapping and
+// leave a document no reader can parse — every reader then falls back to its
+// defaults, losing the operator's settings without a word. The key names are looked
+// up inside the section too, so a same-named key elsewhere does not suppress the
+// one this section owes.
+func ensureSectionKeys(content, header string, entries []sectionEntry) (string, int) {
+	lines := strings.Split(content, "\n")
+	inSection := false
+	sectionIndent := -1
+	keyIndent := ""
+	insertAt := -1
+	existing := make(map[string]bool, len(entries))
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inSection {
+			// The header may carry an inline comment ("done_verify: # on").
+			if name, rest, found := strings.Cut(trimmed, ":"); found && name+":" == header {
+				tail := strings.TrimSpace(rest)
+				if tail == "" || strings.HasPrefix(tail, "#") {
+					inSection = true
+					sectionIndent = len(line) - len(strings.TrimLeft(line, " \t"))
+					insertAt = i + 1
+				}
+			}
+			continue
+		}
+		if len(trimmed) == 0 || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent <= sectionIndent {
+			break
+		}
+		existing[strings.SplitN(trimmed, ":", 2)[0]] = true
+		if keyIndent == "" {
+			keyIndent = line[:indent]
+		}
+		insertAt = i + 1
+	}
+
+	if !inSection {
+		return content, 0
+	}
+	if keyIndent == "" {
+		keyIndent = strings.Repeat(" ", sectionIndent+2)
+	}
+
+	var added []string
+	count := 0
+	for _, entry := range entries {
+		if existing[entry.key] {
+			continue
+		}
+		if entry.comment != "" {
+			added = append(added, keyIndent+"# "+entry.comment)
+		}
+		added = append(added, keyIndent+entry.key+": "+entry.value)
+		count++
+	}
+	if count == 0 {
+		return content, 0
+	}
+	before := strings.Join(lines[:insertAt], "\n")
+	after := strings.Join(lines[insertAt:], "\n")
+	return before + "\n" + strings.Join(added, "\n") + "\n" + after, count
 }
 
 // insertAtEndOfSection inserts snippet at the end of a YAML section (before the next top-level key).

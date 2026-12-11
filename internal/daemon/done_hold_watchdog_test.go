@@ -23,16 +23,16 @@ func backdateDONEHold(t *testing.T, s *storage.Store, agentID string, since time
 	}
 }
 
-// withheldDONE is the setup every test here shares: an agent whose DONE payload
-// was withheld by the delivery check, so the row is paused and the hold exists.
+// withheldDONE is the setup every test here shares: an agent whose DONE was
+// delivered under a withheld verdict, so the row is paused and the hold exists.
 func withheldDONE(t *testing.T, h *Handler, s *storage.Store, id, repo string) storage.Agent {
 	t.Helper()
 	agent := endToEndAgent(t, h, s, id, repo, "[COMMIT: "+strings.Repeat("0", 40)+"]\n")
-	// The refusal is the sender's answer on the call itself; the daemon holds
-	// the message and pauses the row.
+	// The note is the sender's answer on the call itself; the payload is delivered
+	// and the row is paused.
 	hold := sendDONE(t, h, agent, doneDeliveryPayload)
-	if hold.Error == "" {
-		t.Fatalf("the DONE payload was delivered without a verdict: %+v", hold)
+	if notice := senderNotice(t, hold); !strings.Contains(notice, "WITHHELD") {
+		t.Fatalf("the DONE payload carries no withheld verdict: %q", notice)
 	}
 	after, err := s.AgentGet(id)
 	if err != nil {
@@ -41,10 +41,10 @@ func withheldDONE(t *testing.T, h *Handler, s *storage.Store, id, repo string) s
 	return *after
 }
 
-// A withheld DONE is a state change the orchestrator reads at once. The DONE
-// itself stays where it is; what arrives is the class, the fact that the
-// message did not reach it, and that the agent is held with the command.
-func TestWithheldDONENotifiesTheOrchestratorImmediately(t *testing.T) {
+// A withheld verdict is a state change the orchestrator reads at once, because the
+// DONE itself arrives with the note: the payload, the class that held it back, and
+// the command that produces the verdict.
+func TestWithheldDONEArrivesWithItsNote(t *testing.T) {
 	resetDoneGuardState()
 	resetDoneGateVerifyStates()
 	h, s := mustHandler(t)
@@ -54,12 +54,12 @@ func TestWithheldDONENotifiesTheOrchestratorImmediately(t *testing.T) {
 
 	messages := orchestratorMessages(t, s, agent.CallerSession)
 	if len(messages) != 1 {
-		t.Fatalf("the orchestrator received %d messages, want 1: %v", len(messages), messages)
+		t.Fatalf("the orchestrator received %d messages, want the one annotated DONE: %v", len(messages), messages)
 	}
 	notice := messages[0]
-	for _, want := range []string{"DONE-WITHHELD", "defect", "withheld", "verify-claims"} {
+	for _, want := range []string{"[DONE]", "verdict: WITHHELD", "defect", "verify-claims"} {
 		if !strings.Contains(notice, want) {
-			t.Errorf("the notice does not carry %q: %q", want, notice)
+			t.Errorf("the DONE does not carry %q: %q", want, notice)
 		}
 	}
 }
@@ -113,7 +113,7 @@ func TestHoldWatchdogEscalatesAnUndecidedHold(t *testing.T) {
 	repo, _, _ := claimsRepo(t)
 
 	agent := withheldDONE(t, h, s, "held-silent", repo)
-	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneVerifyMaxWait()-time.Minute))
+	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneHoldWindow()-time.Minute))
 	before := len(orchestratorMessages(t, s, agent.CallerSession))
 
 	h.checkDONEHoldWatchdog()
@@ -152,7 +152,7 @@ func TestHoldSurvivesADaemonRestart(t *testing.T) {
 	repo, _, _ := claimsRepo(t)
 
 	agent := withheldDONE(t, h, s, "held-restart", repo)
-	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneVerifyMaxWait()-time.Minute))
+	backdateDONEHold(t, s, agent.ID, time.Now().Add(-h.doneHoldWindow()-time.Minute))
 
 	// The restart: a new handler, the same store, no in-memory state.
 	resetDoneGateVerifyStates()

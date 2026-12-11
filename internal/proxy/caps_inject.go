@@ -162,9 +162,13 @@ func injectCapabilitiesTurnImpl(
 	}
 	// Project scope: the daemon filters out caps scoped to other projects.
 	// Derived from the request's working directory so the catalog stays
-	// project-specific even when the proxy has no explicit project arg.
-	if project := daemonProject(extractProjectName(req), extractWorkingDirectory(req)); project != "" {
-		qp["project"] = project
+	// project-specific even when the proxy has no explicit project arg. The same
+	// value anchors the pattern hint below, and daemonProject(proj, projPath) is
+	// the key the recorder writes the shapes under (proxy.go's
+	// detectReplPatternSuggestion call), so recorder and hint cannot drift apart.
+	projectAnchor := daemonProject(extractProjectName(req), extractWorkingDirectory(req))
+	if projectAnchor != "" {
+		qp["project"] = projectAnchor
 	}
 	raw, err := queryFn("get_active_caps", qp)
 	var caps []CapInjection
@@ -244,13 +248,13 @@ func injectCapabilitiesTurnImpl(
 	newMsgs = append(newMsgs, msgs[insertAt:]...)
 	req["messages"] = newMsgs
 
-	// The REPL-pattern hint is a Claude Code construct: it names a cap function the
-	// REPL can call directly plus the MCP tools around it. opencode has no REPL and
-	// no bare cap function (it reaches a cap through execute_cap with fn), and the
-	// recorded shapes come from Claude's bash/REPL pipelines, so the hint only
-	// sends the other profiles after something that does not exist for them.
-	if profile == models.ProfileClaude {
-		injectReplPatternSuggestionIfReady(req, caps, queryFn)
+	// The existing-cap hint names a cap function the REPL can call directly plus
+	// the MCP tools around it, so that branch stays Claude-only. The no-match
+	// branch — "no cap covers this shape, build one" — is the same move in both
+	// dialects and reaches opencode in a Code-Mode wording (injectReplPattern-
+	// SuggestionIfReady decides which). codex has neither dialect recorded.
+	if profile == models.ProfileClaude || profile == models.ProfileOpencode {
+		injectReplPatternSuggestionIfReady(req, caps, projectAnchor, profile, queryFn)
 	}
 
 	return true
@@ -259,24 +263,37 @@ func injectCapabilitiesTurnImpl(
 func injectReplPatternSuggestionIfReady(
 	req map[string]any,
 	caps []CapInjection,
+	requestProject string,
+	profile models.PromptProfile,
 	queryFn func(method string, params map[string]any) (json.RawMessage, error),
 ) {
-	if queryFn == nil || len(caps) == 0 {
+	if queryFn == nil {
 		return
 	}
-	project := ""
-	for _, c := range caps {
-		if c.Project != "" {
-			project = c.Project
-			break
+	// Anchor on the request's project first: it is the key the recorder wrote the
+	// shapes under. The caps response used to be the only anchor, which made the
+	// hint unreachable in a project without a single project-bound cap — every
+	// cap there is user-scoped and carries an empty Project.
+	project := requestProject
+	if project == "" {
+		for _, c := range caps {
+			if c.Project != "" {
+				project = c.Project
+				break
+			}
 		}
 	}
-	// All-globals threads (every cap is user-scoped, Project=="") have no
-	// project anchor in the caps response — get_repl_pattern_suggestion needs
-	// one to scope recorded patterns. Skip silently; resolving via thread→project
-	// would require a daemon-side RPC which is out of scope for this fix.
 	if project == "" {
 		return
+	}
+	// The opencode branch must not add a synchronous daemon call to every request:
+	// a turn that ran no recorder dialect cannot have produced a shape worth
+	// suggesting either, because the recorder writes exactly those. The Claude path
+	// keeps its pre-existing unconditional query.
+	if profile != models.ProfileClaude {
+		if msgs, ok := req["messages"].([]any); ok && !hasRecentREPLActivity(msgs, 20) {
+			return
+		}
 	}
 	activeCapNames := make([]any, 0, len(caps))
 	for _, c := range caps {
@@ -285,17 +302,24 @@ func injectReplPatternSuggestionIfReady(
 		}
 		// Spec § scope: user-scoped caps (Project=="") are usable in any project
 		// context, so they belong in active_caps alongside the chosen project's caps.
-		if c.Project == project || c.Project == "" {
+		if sameProjectOrGlobal(c.Project, project) {
 			activeCapNames = append(activeCapNames, c.Name)
 		}
 	}
-	if len(activeCapNames) == 0 {
-		return
-	}
-	raw, err := queryFn("get_repl_pattern_suggestion", map[string]any{
+	// include_unmatched / unmatched_only: a shape no cap covers is suggestible
+	// too — the hint then proposes building one instead of naming a cap. A profile
+	// that cannot render the existing-cap text says unmatched_only, so it never
+	// consumes a covered row's suggested_at.
+	params := map[string]any{
 		"project":     project,
 		"active_caps": activeCapNames,
-	})
+	}
+	if profile == models.ProfileClaude {
+		params["include_unmatched"] = true
+	} else {
+		params["unmatched_only"] = true
+	}
+	raw, err := queryFn("get_repl_pattern_suggestion", params)
 	if err != nil || raw == nil || string(raw) == "null" {
 		return
 	}
@@ -306,10 +330,46 @@ func injectReplPatternSuggestionIfReady(
 		return
 	}
 	if resp.Pattern.MatchedCap == "" {
+		injectReminderIntoLastUserMessage(req, formatBuildCapSuggestion(*resp.Pattern, project, profile != models.ProfileClaude))
 		return
 	}
-	body := formatReplPatternSuggestion(*resp.Pattern, project)
-	injectReminderIntoLastUserMessage(req, body)
+	// A matched cap the session does not have is not actionable, and the daemon's
+	// active-cap query used to filter exactly that. The decision lives here now
+	// because the same query has to answer the no-match case as well.
+	if profile != models.ProfileClaude || !capNameInList(activeCapNames, resp.Pattern.MatchedCap) {
+		return
+	}
+	injectReminderIntoLastUserMessage(req, formatReplPatternSuggestion(*resp.Pattern, project))
+}
+
+// capNameInList reports whether name is one of the thread's active cap names.
+func capNameInList(names []any, name string) bool {
+	for _, n := range names {
+		if s, ok := n.(string); ok && s == name {
+			return true
+		}
+	}
+	return false
+}
+
+// sameProjectOrGlobal reports whether a cap bound to capProject belongs in the
+// active set of a caller whose working directory is project.
+//
+// The daemon already filtered the rows it returned to those visible for this
+// project, so this is a narrow question: does the caller's own path reach the
+// cap's binding? An exact match does; a cap bound to a directory that contains
+// the working directory does too (a worktree below the repository root is the
+// normal case — yesloop runs in .worktrees/<name> while the cap row carries the
+// checkout). Judging from exact equality dropped those caps from active_caps and
+// made the existing-cap hint unreachable there (consequence review, 09.12.2026).
+func sameProjectOrGlobal(capProject, project string) bool {
+	if capProject == "" || capProject == project {
+		return true
+	}
+	if project == "" {
+		return false
+	}
+	return strings.HasPrefix(project, strings.TrimSuffix(capProject, "/")+"/")
 }
 
 // injectCapabilitiesTurn is the production entry point wired into the proxy
@@ -415,22 +475,47 @@ func renderOpencodeCapabilitiesCatalog(caps []CapInjection) string {
 }
 
 // injectOpencodeCapabilitiesCatalog fetches active caps and injects the opencode catalog
-// into the system prompt. Called from the OpenAI parity pipeline.
-func (s *Server) injectOpencodeCapabilitiesCatalog(req map[string]any, threadID, project string) {
-	if threadID == "" {
+// into the system prompt, then hands the pattern hint to the last user message.
+// Called from the OpenAI parity pipeline.
+func (s *Server) injectOpencodeCapabilitiesCatalog(req map[string]any, ctx *openAIRequestContext) {
+	if ctx == nil || ctx.ThreadID == "" {
 		return
 	}
+	threadID, project := ctx.ThreadID, daemonProject(ctx.Project, ctx.ProjectDir)
 	qp := map[string]any{"thread_id": threadID}
 	// Project scope: without it the daemon returns every project's caps.
 	if project != "" {
 		qp["project"] = project
 	}
 	raw, err := s.queryDaemon("get_active_caps", qp)
-	if err != nil {
-		return
+	var caps []CapInjection
+	if err == nil && len(raw) > 0 {
+		caps, _ = decodeCapsResponse(raw)
 	}
-	caps, err := decodeCapsResponse(raw)
-	if err != nil || len(caps) == 0 {
+
+	// The pattern hint rides the last user message — the Sawtooth tail — exactly
+	// as it does on the Anthropic path, so the cached prefix does not move. Same
+	// call-site gate as the Anthropic sibling: the existing-cap text is a Claude
+	// construct, and codex has neither dialect recorded, so only opencode gets
+	// the build-a-cap wording.
+	//
+	// It is asked before the catalog decides whether there is anything to render:
+	// a workspace with no active cap is exactly the one where "build a cap" is
+	// the answer. Suggestion scope is unmatched_only, and that filter is
+	// `matched_cap = ''` over the recorded column (storage/repl_patterns.go:151),
+	// so it leaves out every row a live cap covers whether or not the active set
+	// travels with the query — the empty set cannot consume a covered row.
+	//
+	// A subagent does not ask: the Anthropic path returns for subagents long
+	// before its hint stage (proxy.go:1676 vs :2183), and the suggestion query
+	// spends the row's suggested_at, so a subagent turn would consume the slot
+	// the main session is meant to receive. Recording stays subagent-inclusive on
+	// both wires — this gate covers the hint only.
+	if ctx.Profile == models.ProfileOpencode && !ctx.Subagent {
+		injectReplPatternSuggestionIfReady(req, caps, project, ctx.Profile, s.queryDaemon)
+	}
+
+	if len(caps) == 0 {
 		return
 	}
 	catalog := renderOpencodeCapabilitiesCatalog(caps)

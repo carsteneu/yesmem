@@ -36,7 +36,7 @@ PLUGIN_DIR := plugins/opencode-yesmem-v2
 RACE_PKGS := ./internal/proxy ./internal/storage ./internal/daemon ./internal/hooks ./internal/guard
 RACE_RUN := TestLLMWiringIsRaceFreeAndVisible|TestEmbedWiringIsRaceFreeAndVisible|TestVectorSearchWithoutWiring|TestStartEmbedWorkerPublishesQueue|TestConsolidationRunnerPersistsBaselineAndCoalescesConcurrentRuns|TestResolveProjectParam_GenerationRaceGuard|TestResolveProjectParam_GenerationConcurrentAccess|TestAttemptRestart_RaceGuard|TestLos58e_TwoConcurrentSpawnsKeepTheirOwnSession|TestAgentNextIDConcurrent_Unique|TestCapStoreConcurrent_NoDeadlock|TestCapsUpsert_CrossGoroutineReadAfterWrite|TestCapsClaimAndRead_ClaimsAtomic|TestDeleteDocSource_IsAtomic|TestEnsureUniqueMessageSequenceUnderConcurrentCallers|TestEnsureUniqueMessageSequenceWaitsForAConcurrentRepair|TestReplaceMessagesBySessionIsAtomic|TestGetPendingRecoveryIsAtomicUnderConcurrency|TestIncrementTurnCount_Concurrent|TestCallModelCachesTheAnswer|TestDaemonCall_Success|TestDaemonCall_Unreachable|TestRunSessionEnd_CallsDaemon|TestRunSessionEnd_DaemonUnreachable
 
-.PHONY: build install deploy deploy-safe restart-services test test-go test-plugin test-race benchmark clean update vet
+.PHONY: build install deploy deploy-safe restart-services test test-go test-plugin test-race benchmark clean update vet install-opencode-plugin
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY) .
@@ -76,6 +76,7 @@ deploy: build
 	fi
 	mkdir -p $(HOME)/.config/opencode/plugins/yesmem-window
 	cp plugins/yesmem-window/tui.tsx $(HOME)/.config/opencode/plugins/yesmem-window/
+	$(MAKE) install-opencode-plugin
 	# The plan block is its own plugin, the way the todo plugin is its own entry.
 	# opencode-sidebar (cache status) is deactivated for now: keep the source, do not
 	# install it. Re-enable by adding it back to this list once it is verified.
@@ -99,6 +100,30 @@ deploy: build
 	$(MAKE) reap-stale-mcp
 	$(MAKE) restart-services
 	@echo "deployed $(VERSION) → $(INSTALL)"
+
+# The opencode-yesmem plugin is the one entry that cannot ride the loop above:
+# its source is versioned as plugins/opencode-yesmem-v2 while opencode expects
+# the directory name opencode-yesmem, so the loop's plugins/$$plugin pattern
+# never matched it. It stayed a hand-made copy for weeks and drifted out of the
+# repo (2026-11-15: rule_guard.ts held a superseded architecture that the daemon
+# had already replaced).
+#
+# rsync keeps the copy honest instead of fresh-only: --delete drops a module the
+# repo removed, the excludes keep tests, fixtures and node_modules out of the
+# runtime directory. package.json is excluded on purpose — `yesmem update` (step
+# 5c, setup.InstallOpencodePlugin) writes the installed manifest with the plugin
+# id and the yesmem version, and overwriting it with the dev manifest would
+# change the plugin identity opencode dedupes on.
+install-opencode-plugin:
+	@dst=$(HOME)/.config/opencode/plugins/opencode-yesmem; \
+	mkdir -p $$dst; \
+	rsync -a --delete \
+		--exclude node_modules --exclude bun.lock --exclude package.json \
+		--exclude '*_test.ts' --exclude '*.test.ts' --exclude '*fixture*' \
+		$(PLUGIN_DIR)/ $$dst/; \
+	[ -f $$dst/package.json ] || \
+		printf '{"name":"opencode-yesmem","version":"dev","type":"module"}\n' > $$dst/package.json; \
+	echo "opencode-yesmem: $$(ls $$dst/*.ts | wc -l) modules → $$dst"
 
 # Kill langlaufende yesmem-mcp-Subprozesse, die noch das alte Binary
 # gemappt haben (/proc/PID/exe → ...yesmem (deleted)). Der mv-Schritt in

@@ -13,32 +13,32 @@ import (
 // (internal/daemon/handler_scheduler.go executeHeadless).
 func TestLos32fHealthCountsHeadlessJobFailures(t *testing.T) {
 	for name, tc := range map[string]struct {
-		daemonLog string
-		wantSF    string
+		daemonLog     string
+		wantSchedFail string
 	}{
 		"failed run": {
-			daemonLog: los32fDaemonLine(`[scheduler] headless job sched-research-9182 failed: exit status 1 (stderr: boom)`),
-			wantSF:    "SF1",
+			daemonLog:     los32fDaemonLine(`[scheduler] headless job sched-research-9182 failed: exit status 1 (stderr: boom)`),
+			wantSchedFail: "1",
 		},
 		"timed out run": {
-			daemonLog: los32fDaemonLine(`[scheduler] headless job sched-research-9182 timed out after 10m0s`),
-			wantSF:    "SF1",
+			daemonLog:     los32fDaemonLine(`[scheduler] headless job sched-research-9182 timed out after 10m0s`),
+			wantSchedFail: "1",
 		},
 		"two failing jobs": {
 			daemonLog: los32fDaemonLine(`[scheduler] headless job sched-research-9182 failed: exit status 1 (stderr: boom)`) +
 				los32fDaemonLine(`[scheduler] headless job sched-refine-4410 timed out after 10m0s`),
-			wantSF: "SF2",
+			wantSchedFail: "2",
 		},
 		"bash job failure still counted": {
-			daemonLog: los32fDaemonLine(`[scheduler] bash job sched-rocketchat-poll-74211 FAILED (exit=1): exit status 1`),
-			wantSF:    "SF1",
+			daemonLog:     los32fDaemonLine(`[scheduler] bash job sched-rocketchat-poll-74211 FAILED (exit=1): exit status 1`),
+			wantSchedFail: "1",
 		},
 		// executeHeadless writes this form when the run never starts, e.g. a
 		// sandbox profile whose ai-jail is missing. It is a failure, not a skip,
 		// and it used to carry no "failed:" at all.
 		"run refused before start": {
-			daemonLog: los32fDaemonLine(`[scheduler] headless job sched-research-9182: exec: "ai-jail": executable file not found in $PATH`),
-			wantSF:    "SF1",
+			daemonLog:     los32fDaemonLine(`[scheduler] headless job sched-research-9182: exec: "ai-jail": executable file not found in $PATH`),
+			wantSchedFail: "1",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -47,8 +47,8 @@ func TestLos32fHealthCountsHeadlessJobFailures(t *testing.T) {
 			if !strings.Contains(res.stored, `"status":"degraded"`) {
 				t.Errorf("stored report = %s, want degraded: a scheduled job failed", res.stored)
 			}
-			if !strings.Contains(res.stored, tc.wantSF+" C") {
-				t.Errorf("stored report = %s, want %s in the summary", res.stored, tc.wantSF)
+			if !strings.Contains(res.stored, "sched-fail "+tc.wantSchedFail+", cache ") {
+				t.Errorf("stored report = %s, want %s in the summary", res.stored, tc.wantSchedFail)
 			}
 		})
 	}
@@ -67,8 +67,8 @@ func TestLos32fHealthIgnoresSuccessfulAndSkippedHeadlessRuns(t *testing.T) {
 	if strings.Contains(res.stored, `"status":"degraded"`) {
 		t.Errorf("stored report = %s, want healthy: no headless run failed", res.stored)
 	}
-	if !strings.Contains(res.stored, "SF0 C") {
-		t.Errorf("stored report = %s, want SF0", res.stored)
+	if !strings.Contains(res.stored, "sched-fail 0, cache ") {
+		t.Errorf("stored report = %s, want sched-fail 0", res.stored)
 	}
 }
 
@@ -81,11 +81,11 @@ func TestLos32fHealthClassifiesUpstreamReadErrorAsAPIError(t *testing.T) {
 
 	res := los32eRunBash(t, proxyLog, "")
 
-	if !strings.Contains(res.stored, "A1(") {
-		t.Errorf("stored report = %s, want A1: the upstream body read failed", res.stored)
+	if !strings.Contains(res.stored, "api 1 (") {
+		t.Errorf("stored report = %s, want api 1: the upstream body read failed", res.stored)
 	}
-	if !strings.Contains(res.stored, "T0") {
-		t.Errorf("stored report = %s, want T0: the daemon did not time out", res.stored)
+	if !strings.Contains(res.stored, "daemon-timeouts 0") {
+		t.Errorf("stored report = %s, want daemon-timeouts 0: the daemon did not time out", res.stored)
 	}
 }
 
@@ -98,8 +98,8 @@ func TestLos32fHeadlessRulesDoNotOverMatch(t *testing.T) {
 
 		res := los32eRunBash(t, "", daemonLog)
 
-		if !strings.Contains(res.stored, "SF0 C") {
-			t.Errorf("stored report = %s, want SF0: the run finished", res.stored)
+		if !strings.Contains(res.stored, "sched-fail 0, cache ") {
+			t.Errorf("stored report = %s, want sched-fail 0: the run finished", res.stored)
 		}
 	})
 
@@ -108,8 +108,8 @@ func TestLos32fHeadlessRulesDoNotOverMatch(t *testing.T) {
 
 		res := los32eRunBash(t, "", daemonLog)
 
-		if !strings.Contains(res.stored, "SF1 C") {
-			t.Errorf("stored report = %s, want SF1: one line, one failure", res.stored)
+		if !strings.Contains(res.stored, "sched-fail 1, cache ") {
+			t.Errorf("stored report = %s, want sched-fail 1: one line, one failure", res.stored)
 		}
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carsteneu/yesmem/internal/verify/claimtypes"
 	"github.com/carsteneu/yesmem/internal/verify/engine"
 )
 
@@ -48,20 +49,22 @@ func TestQualityMarkerTemplatesAreNoClaims(t *testing.T) {
 	}
 }
 
-// Every profile has to carry language data: a quality claim without it could only
-// report an environment gap.
-func TestProfilesCarryLanguages(t *testing.T) {
+// Every run has to carry language data: a quality claim without it could only
+// report an environment gap. The data is the catalog's (claimtypes), not a
+// profile's, so this test checks the list the gate actually starts from.
+func TestTheGateStartsWithCompleteLanguageData(t *testing.T) {
 	for name, profile := range profiles {
 		if len(profile.requirements) == 0 {
 			t.Errorf("%s: no requirements", name)
 		}
-		if len(profile.languages) == 0 {
-			t.Errorf("%s: no language data", name)
-		}
-		for _, language := range profile.languages {
-			if language.Name == "" || language.TestCommand == "" {
-				t.Errorf("%s: incomplete language %+v", name, language)
-			}
+	}
+	languages := claimtypes.LoadCatalog("").Languages()
+	if len(languages) == 0 {
+		t.Fatal("no language data")
+	}
+	for _, language := range languages {
+		if language.Name == "" || language.TestCommand == "" {
+			t.Errorf("incomplete language %+v", language)
 		}
 	}
 }

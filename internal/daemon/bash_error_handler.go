@@ -506,10 +506,13 @@ func autoCorrectSaveParams(active *models.Learning, meta CapMeta, scriptName, fi
 		"test_date": time.Now().Format(time.RFC3339),
 		"source":    "auto_correct_accepted",
 	}
-	if active != nil {
-		if active.Project != "" {
-			params["project"] = active.Project
-		}
+	if active != nil && active.Project != "" {
+		params["project"] = active.Project
+	} else {
+		// State the binding the row already has. An omitted scope would edit the
+		// row that resolution finds, which is right only as long as the row is
+		// the same one this repair read — naming it keeps the two in step.
+		params["scope"] = "user"
 	}
 	if meta.Description != "" {
 		params["description"] = meta.Description
@@ -523,16 +526,15 @@ func autoCorrectSaveParams(active *models.Learning, meta CapMeta, scriptName, fi
 		params["tags"] = tags
 	}
 	if len(meta.Actions) > 0 {
-		// save_cap only takes actions from the params; omitting them emptied the
-		// cap's actions on every auto-corrected fix.
+		// The repair carries the cap's own actions. save_cap would inherit them from
+		// the row it edits, so this is the explicit answer rather than a workaround.
 		if actionsJSON, aErr := json.Marshal(meta.Actions); aErr == nil {
 			params["actions"] = string(actionsJSON)
 		}
 	}
 	if len(meta.Requires) > 0 {
-		// Same class as actions: a declared list wins over detection, and omitting
-		// it replaced the cap's declaration with whatever a scan of the repaired
-		// body found.
+		// A declared list wins over detection, so it is passed on: the inherited
+		// list would be the same one, and naming it keeps the intent visible here.
 		params["requires"] = strings.Join(meta.Requires, ",")
 	}
 	params["auto_active"] = meta.AutoActive

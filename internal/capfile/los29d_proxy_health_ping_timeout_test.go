@@ -28,14 +28,14 @@ func TestLos29dHealthCountsPingTimeoutsApart(t *testing.T) {
 	if !strings.Contains(res.report, `"status":"degraded"`) {
 		t.Fatalf("report = %s, want degraded: the cache of that session is not kept warm", res.report)
 	}
-	if !strings.Contains(res.report, "K0(0/3)") {
-		t.Errorf("report = %s, want K0(0/3): zero warmed pings, three timeouts", res.report)
+	if !strings.Contains(res.report, "pings 0 (0 over 1k/3)") {
+		t.Errorf("report = %s, want pings 0 (0 over 1k/3): zero warmed pings, three timeouts", res.report)
 	}
-	if !strings.Contains(res.report, "A0(0/0)") {
-		t.Errorf("report = %s, want A0(0/0): a timeout is not an upstream error", res.report)
+	if !strings.Contains(res.report, "api 0 (0 overloaded/0 rate limited)") {
+		t.Errorf("report = %s, want api 0 (0 overloaded/0 rate limited): a timeout is not an upstream error", res.report)
 	}
-	// The K token carries only the count, so the alert has to name the cause:
-	// "K0(0/3)" alone reads like an outage.
+	// The ping counter carries only the count, so the alert has to name the cause:
+	// "pings 0 (0 over 1k/3)" alone reads like an outage.
 	if !strings.Contains(res.broadcast, "prompt exceeded the ping budget") {
 		t.Errorf("broadcast = %s, want the timeout named as a budget problem", res.broadcast)
 	}
@@ -64,8 +64,8 @@ func TestLos29dHealthToleratesASinglePingTimeout(t *testing.T) {
 	if !strings.Contains(res.report, `"status":"healthy"`) {
 		t.Errorf("report = %s, want healthy: one timeout is not a standing condition", res.report)
 	}
-	if !strings.Contains(res.report, "K1(0/1)") {
-		t.Errorf("report = %s, want K1(0/1): one warmed ping and one timeout", res.report)
+	if !strings.Contains(res.report, "pings 1 (0 over 1k/1)") {
+		t.Errorf("report = %s, want pings 1 (0 over 1k/1): one warmed ping and one timeout", res.report)
 	}
 }
 
@@ -76,15 +76,15 @@ func TestLos29dHealthKeepsUpstreamPingFailures(t *testing.T) {
 
 	res := los38nRunHandler(t, upstream, "", nil)
 
-	if !strings.Contains(res.report, "A1(0/0)") {
-		t.Errorf("report = %s, want A1(0/0): the rejected ping is an API error, no overload, no rate limit", res.report)
+	if !strings.Contains(res.report, "api 1 (0 overloaded/0 rate limited)") {
+		t.Errorf("report = %s, want api 1 (0 overloaded/0 rate limited): the rejected ping is an API error, no overload, no rate limit", res.report)
 	}
-	if strings.Contains(res.report, "K0(0/") {
+	if strings.Contains(res.report, "pings 0 (0 over 1k/") {
 		t.Errorf("report = %s, want no timeout suffix for a rejected ping", res.report)
 	}
 }
 
-// A window can hold both: a warmed ping and a later timeout. The K token stays
+// A window can hold both: a warmed ping and a later timeout. The ping counter stays
 // in its established form and grows the timeout field only where one exists.
 func TestLos29dHealthMixedWindowKeepsTheKTokenReadable(t *testing.T) {
 	proxyLog := los32eProxyLine(`[keepalive] ping tid=abc cache_read=500000 cache_write=120 out=4 remaining=2 mode=auto`) +
@@ -92,11 +92,11 @@ func TestLos29dHealthMixedWindowKeepsTheKTokenReadable(t *testing.T) {
 
 	res := los38nRunHandler(t, proxyLog, "", nil)
 
-	if !strings.Contains(res.report, "K1(0/1)") {
-		t.Errorf("report = %s, want K1(0/1): one warmed ping and one timeout", res.report)
+	if !strings.Contains(res.report, "pings 1 (0 over 1k/1)") {
+		t.Errorf("report = %s, want pings 1 (0 over 1k/1): one warmed ping and one timeout", res.report)
 	}
-	if !strings.Contains(res.report, "A0(0/0)") {
-		t.Errorf("report = %s, want A0(0/0)", res.report)
+	if !strings.Contains(res.report, "api 0 (0 overloaded/0 rate limited)") {
+		t.Errorf("report = %s, want api 0 (0 overloaded/0 rate limited)", res.report)
 	}
 }
 

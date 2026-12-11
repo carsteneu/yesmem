@@ -95,3 +95,31 @@ func TestLos56i_MigrationRetiresTheObsoleteCap(t *testing.T) {
 		t.Errorf("second run retired %d caps, want 0", n)
 	}
 }
+
+// The second retirement list carries a name retired by decision, not by a bundle removal: the guard cap's row
+// must be withdrawn by the same migration, or it survives every update and stays runnable.
+func TestLos56i_MigrationRetiresTheGuardCap(t *testing.T) {
+	store, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	seedCapLearning(t, store, "rule_guard")
+	seedCapLearning(t, store, "telegram")
+
+	retired, err := retireObsoleteCaps(store, io.Discard)
+	if err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	if retired != 1 {
+		t.Errorf("retired = %d, want 1", retired)
+	}
+
+	names := activeCapNames(t, store)
+	if names["rule_guard"] {
+		t.Error("rule_guard is still active after the migration")
+	}
+	if !names["telegram"] {
+		t.Error("telegram was retired although it is not on either list")
+	}
+}

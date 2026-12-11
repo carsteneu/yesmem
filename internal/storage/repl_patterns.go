@@ -98,33 +98,81 @@ func (s *Store) GetReadyReplPatternSuggestion(project string, threshold int) (*R
 	return &p, nil
 }
 
+// ReplPatternScope selects which rows the suggestion query may return. The
+// caller states what it can act on: a matched row needs the cap, an uncovered row
+// needs "build one", and a caller that cannot render the matched text must not
+// consume a matched row's suggested_at.
+type ReplPatternScope int
+
+const (
+	// ReplPatternActiveOnly is the historical filter: the row's matched_cap must
+	// be an active cap. An empty active list returns nothing.
+	ReplPatternActiveOnly ReplPatternScope = iota
+	// ReplPatternActiveOrUnmatched adds the uncovered rows. Covered rows come
+	// first, so a caller that can render both keeps the existing-cap answer until
+	// nothing covers the shape any more.
+	ReplPatternActiveOrUnmatched
+	// ReplPatternUnmatchedOnly returns uncovered rows only.
+	ReplPatternUnmatchedOnly
+)
+
 // GetReadyReplPatternSuggestionForActiveCaps is the active-cap-filtered
-// variant of GetReadyReplPatternSuggestion. It only returns rows whose
-// matched_cap is non-empty AND appears in activeCaps. An empty activeCaps
-// list returns (nil, nil) without touching the DB. Atomically marks
-// suggested_at=NOW on the returned row.
-func (s *Store) GetReadyReplPatternSuggestionForActiveCaps(project string, threshold int, activeCaps []string) (*ReplPatternObservation, error) {
-	if len(activeCaps) == 0 {
+// variant of GetReadyReplPatternSuggestion. Under ReplPatternActiveOnly it only
+// returns rows whose matched_cap is non-empty AND appears in activeCaps, and an
+// empty activeCaps list returns (nil, nil) without touching the DB.
+// ReplPatternActiveOrUnmatched admits the uncovered rows (an empty matched_cap)
+// because "build a cap for this" is the other answer to a repeated shape, with
+// covered rows ordered first. ReplPatternUnmatchedOnly leaves the covered rows
+// out entirely, so a caller that cannot act on them does not burn their
+// suggested_at.
+//
+// Atomically marks suggested_at=NOW on the returned row.
+func (s *Store) GetReadyReplPatternSuggestionForActiveCaps(project string, threshold int, activeCaps []string, scope ReplPatternScope) (*ReplPatternObservation, error) {
+	if len(activeCaps) == 0 && scope == ReplPatternActiveOnly {
 		return nil, nil
 	}
-	placeholders := make([]string, len(activeCaps))
 	args := make([]any, 0, 2+len(activeCaps))
 	args = append(args, project, threshold)
-	for i, cap := range activeCaps {
-		placeholders[i] = "?"
-		args = append(args, cap)
+
+	var matched string
+	if len(activeCaps) == 0 {
+		// Reached only with ActiveOrUnmatched: no cap is in reach, so only the
+		// uncovered shapes are suggestible.
+		matched = "matched_cap = ''"
+	} else {
+		placeholders := make([]string, len(activeCaps))
+		for i, cap := range activeCaps {
+			placeholders[i] = "?"
+			args = append(args, cap)
+		}
+		covered := "matched_cap != '' AND matched_cap IN (" + strings.Join(placeholders, ",") + ")"
+		switch scope {
+		case ReplPatternUnmatchedOnly:
+			matched = "matched_cap = ''"
+		case ReplPatternActiveOrUnmatched:
+			matched = "(matched_cap = '' OR " + covered + ")"
+		default:
+			matched = covered
+		}
 	}
+
+	// Covered rows first when both kinds are allowed: the Claude hint has an
+	// existing-cap branch, and it must keep winning while a covering cap is ready.
+	order := "count DESC, last_seen DESC, id DESC"
+	if scope == ReplPatternActiveOrUnmatched {
+		order = "(matched_cap = '') ASC, " + order
+	}
+
 	query := `
 		SELECT id, project, shape_hash, first_cmd_example, matched_cap, count, dismiss_count,
 		       first_seen, last_seen, suggested_at, dismissed_permanent_at
 		FROM repl_pattern_observations
 		WHERE project = ?
 		  AND count >= ?
-		  AND matched_cap != ''
-		  AND matched_cap IN (` + strings.Join(placeholders, ",") + `)
+		  AND ` + matched + `
 		  AND suggested_at IS NULL
 		  AND dismissed_permanent_at IS NULL
-		ORDER BY count DESC, last_seen DESC
+		ORDER BY ` + order + `
 		LIMIT 1`
 	row := s.readerDB().QueryRow(query, args...)
 	var p ReplPatternObservation

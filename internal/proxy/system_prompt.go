@@ -136,6 +136,128 @@ func extractSkillBlock(req map[string]any) string {
 	return ""
 }
 
+// extractCodeModeBlock extracts the opencode Code Mode section (its header plus
+// the rendered tool catalog) from the system block that the replacement
+// overwrites. replaceFirstSystemBlock overwrites a whole block, and opencode
+// joins its agent prompt and every instruction — the catalog among them — into
+// one system message, so the catalog is gone unless it is pulled out first.
+// Mirrors extractSkillBlock, except for the block scope: a catalog in another
+// block survives the replacement anyway, and copying it would append it twice.
+func extractCodeModeBlock(req map[string]any) string {
+	return codeModeSection(opencodeSystemText(req))
+}
+
+// opencodeSystemText returns the text of the block replaceFirstSystemBlock
+// rewrites, or "" when the request has no text block.
+func opencodeSystemText(req map[string]any) string {
+	system, _ := req["system"].([]any)
+	for _, block := range system {
+		b, ok := block.(map[string]any)
+		if !ok {
+			continue
+		}
+		if typ, _ := b["type"].(string); typ != "text" {
+			continue
+		}
+		text, _ := b["text"].(string)
+		return text
+	}
+	return ""
+}
+
+// codeModeSectionLooksBroken reports a request that talks about Code Mode but
+// carries no section the extractor understands. opencode renders three shapes:
+// the header with its catalog, a one-line form for an empty catalog, and nothing
+// at all when Code Mode is off. A mention without either of the first two means
+// the rendering changed and the catalog is being dropped — the only signal that
+// shape would ever produce.
+func codeModeSectionLooksBroken(req map[string]any) bool {
+	text := opencodeSystemText(req)
+	if !strings.Contains(text, "Code Mode") {
+		return false
+	}
+	if strings.Contains(text, "No Code Mode tools are currently available") {
+		return false
+	}
+	return codeModeSection(text) == ""
+}
+
+// codeModeBoundaries open the instruction parts that end the section at column 0:
+// a following level-1 heading and the environment trailer. Indented lines are no
+// boundary here — inside a catalog they can belong to a multi-line signature.
+//
+// opencode renders the catalog before its further instructions (mcp,
+// references, skills, discovery, builtins — session/context.ts order), and none
+// of those necessarily opens with a boundary. A part without one is carried
+// along at the end of the section, which keeps its text and its place; a part
+// after a boundary is dropped on replacement exactly as it was before this
+// preservation, except for the skills block, which extractSkillBlock re-appends.
+var codeModeBoundaries = []string{"# ", "Today's date:", "<env>"}
+
+// skillsBlockBoundary ends the section wherever it starts. opencode renders it at
+// column 0, but an indented marker must not slip into the section: it would then
+// be appended a second time by extractSkillBlock.
+const skillsBlockBoundary = "<available_skills>"
+
+// codeModeSection slices the Code Mode section out of one system text. It runs
+// from the "# Code Mode" line to the first line that opens a following
+// instruction part (lineOpensInstructionPart), or to the end of the text when
+// none follows. The catalog body carries no boundary itself: namespace and entry
+// lines are "- …" and "  - …", and signature continuations start at the line
+// start but never with a boundary. Lines are scanned by offset rather than
+// split, because the text is the whole client system prompt.
+func codeModeSection(text string) string {
+	start := -1
+	for off, next := 0, 0; ; off = next {
+		var line string
+		line, next = lineAt(text, off)
+		if strings.TrimRight(line, " \t\r") == "# Code Mode" {
+			start = off
+			break
+		}
+		if next < 0 {
+			return ""
+		}
+	}
+	end := len(text)
+	for off, next := start, start; ; off = next {
+		line, following := lineAt(text, off)
+		next = following
+		if off > start && lineOpensInstructionPart(line) {
+			end = off
+			break
+		}
+		if next < 0 {
+			break
+		}
+	}
+	section := strings.TrimRight(text[start:end], " \t\r\n")
+	if section == "" {
+		return ""
+	}
+	return "\n\n" + section
+}
+
+// lineOpensInstructionPart reports whether the line starts a part opencode
+// renders beside the catalog.
+func lineOpensInstructionPart(line string) bool {
+	for _, boundary := range codeModeBoundaries {
+		if strings.HasPrefix(line, boundary) {
+			return true
+		}
+	}
+	return strings.HasPrefix(strings.TrimLeft(line, " \t"), skillsBlockBoundary)
+}
+
+// lineAt returns the line starting at off, without its line break, and the
+// offset of the following line, or -1 when off is in the last line.
+func lineAt(text string, off int) (string, int) {
+	if i := strings.IndexByte(text[off:], '\n'); i >= 0 {
+		return strings.TrimSuffix(text[off:off+i], "\r"), off + i + 1
+	}
+	return text[off:], -1
+}
+
 func replaceFirstSystemBlock(req map[string]any, content string) {
 	system, _ := req["system"].([]any)
 	for i, block := range system {

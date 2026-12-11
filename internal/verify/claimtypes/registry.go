@@ -18,6 +18,7 @@ func All() []engine.ClaimType {
 		{Kind: "branch_pushed", Markers: []string{"BRANCH"}, Check: CheckBranchPushed, NeedsRepo: true, BindsCommit: true},
 		{Kind: "merge", Markers: []string{"MERGE"}, Check: CheckMerge, BindsCommit: true},
 		{Kind: "deploy", Markers: []string{"DEPLOY"}, Check: CheckDeploy},
+		{Kind: "push", Markers: []string{"PUSH"}, Match: MatchPush, Check: CheckPush},
 		{Kind: "unknown_marker", Check: CheckUnknownMarker},
 		{Kind: "profile", Check: CheckProfile},
 		{Kind: "worktree_clean", Check: CheckWorktreeClean, NeedsRepo: true},

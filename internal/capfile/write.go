@@ -60,43 +60,110 @@ func Render(cf *CapFile) []byte {
 	if cf.AutoActive {
 		b.WriteString("auto_active: true\n")
 	}
+	// The value is written as a literal, not formatted: "tool" is the only
+	// value Parse accepts, and an interpolated field here would be the same
+	// frontmatter-injection seam that tags and requires had (los56f).
+	if cf.Expose == "tool" {
+		b.WriteString("expose: tool\n")
+	}
 	b.WriteString("---\n")
 
-	b.WriteString("\n## Purpose\n\n")
-	b.WriteString(cf.Purpose)
-	b.WriteString("\n")
-
-	b.WriteString("\n## Scripts\n")
-	for _, sc := range cf.Scripts {
-		renderScript(&b, sc)
+	// The text between the frontmatter and the first header belongs to the
+	// document: it is written back before any section, exactly once.
+	if cf.Preamble != "" {
+		b.WriteString("\n")
+		b.WriteString(strings.TrimRight(cf.Preamble, "\n"))
+		b.WriteString("\n")
 	}
 
-	if cf.DatabaseSQL != "" {
+	// The sections follow the order the file recorded, so an export reproduces the
+	// document instead of a re-sorted copy of it. A CapFile built in memory carries
+	// no list and gets the canonical order below.
+	written := map[string]bool{}
+	for _, s := range cf.Sections {
+		// A modelled name occurs once in the output, because its content lives in a
+		// field. An unmodelled one is the author's text and is written every time it
+		// occurs — a file may say "## Notes" twice.
+		if IsModelledSection(s.Name) && written[s.Name] {
+			continue
+		}
+		if renderSection(&b, cf, s.Name, s.Body, true) {
+			written[s.Name] = true
+		}
+	}
+	for _, name := range []string{"Purpose", "Scripts", "Database", "Actions"} {
+		if !written[name] {
+			renderSection(&b, cf, name, "", false)
+		}
+	}
+
+	return []byte(b.String())
+}
+
+// renderSection writes one "## " block and reports whether it produced anything.
+// The modelled names are rebuilt from their fields — ## Database from the live
+// schema, never from the text the file carried. Anything else is the author's
+// text and is written back as it came.
+//
+// listed says the file carried this section. A listed modelled section is written
+// even when its field is empty: an empty ## Database states that the cap is
+// stateless, and dropping the heading would change a document the row records.
+func renderSection(b *strings.Builder, cf *CapFile, name, body string, listed bool) bool {
+	switch name {
+	case "Purpose":
+		b.WriteString("\n## Purpose\n\n")
+		b.WriteString(cf.Purpose)
+		b.WriteString("\n")
+		return true
+	case "Scripts":
+		b.WriteString("\n## Scripts\n")
+		for _, sc := range cf.Scripts {
+			renderScript(b, sc)
+		}
+		return true
+	case "Database":
+		if cf.DatabaseSQL == "" {
+			if !listed {
+				return false
+			}
+			b.WriteString("\n## Database\n")
+			return true
+		}
 		b.WriteString("\n## Database\n\n")
 		b.WriteString("```sql\n")
 		b.WriteString(formatSQL(cf.DatabaseSQL))
 		b.WriteString("\n```\n")
-	}
-
-	if len(cf.Actions) > 0 {
+		return true
+	case "Actions":
+		if len(cf.Actions) == 0 {
+			if !listed {
+				return false
+			}
+			b.WriteString("\n## Actions\n")
+			return true
+		}
 		b.WriteString("\n## Actions\n\n")
 		names := make([]string, 0, len(cf.Actions))
 		for k := range cf.Actions {
 			names = append(names, k)
 		}
 		sort.Strings(names)
-		for i, name := range names {
+		for i, action := range names {
 			if i > 0 {
 				b.WriteString("\n")
 			}
-			b.WriteString(fmt.Sprintf("### %s\n\n", name))
-			body := strings.TrimRight(cf.Actions[name], "\n")
-			b.WriteString(body)
+			b.WriteString(fmt.Sprintf("### %s\n\n", action))
+			b.WriteString(strings.TrimRight(cf.Actions[action], "\n"))
 			b.WriteString("\n")
 		}
+		return true
 	}
-
-	return []byte(b.String())
+	b.WriteString("\n## " + name + "\n")
+	if text := strings.TrimRight(body, "\n"); text != "" {
+		b.WriteString(text)
+		b.WriteString("\n")
+	}
+	return true
 }
 
 func renderScript(b *strings.Builder, sc Script) {
@@ -118,9 +185,12 @@ func renderScript(b *strings.Builder, sc Script) {
 
 	// Schema: emit when present and non-default. For repl-tool scripts, the schema
 	// is derived from the JS signature on parse — only emit if it's non-derivable.
+	// A derivation of an older binary counts as derivable too: such a row is not the
+	// author's schema, and writing it back would pin the weaker derivation into the
+	// file (see deriveSchemaBeforeTypes).
 	if sc.Kind == "tool" && sc.Schema != "" && sc.Schema != "{}" {
 		derivedSchema := DeriveSchema(sc.Body)
-		if sc.Schema != derivedSchema {
+		if sc.Schema != derivedSchema && sc.Schema != deriveSchemaBeforeTypes(sc.Body) {
 			b.WriteString(fmt.Sprintf("schema: %s\n", sc.Schema))
 		}
 	}
@@ -192,11 +262,174 @@ func EnsureDirOwnerOnly(dir string) error {
 // written owner-only: the daemon imports scripts from this directory, and a body
 // names endpoints, paths and command lines. The directory gets the same mode: its
 // listing names every installed cap and its mtime (YM-353).
+//
+// A render larger than the reader's own limit is refused rather than written: it
+// would be a CAP.md that ReadNoFollow skips forever, leaving the row as the only
+// readable copy and the file impossible to edit.
 func WriteFile(cf *CapFile, dir string) error {
 	if err := EnsureDirOwnerOnly(dir); err != nil {
 		return fmt.Errorf("create cap directory: %w", err)
 	}
-	return WriteOwnerOnly(filepath.Join(dir, "CAP.md"), Render(cf))
+	data := Render(cf)
+	if len(data) > MaxCapFileSize {
+		return fmt.Errorf("render %s: %d bytes, larger than the %d byte a cap file may have", cf.Name, len(data), MaxCapFileSize)
+	}
+	return WriteOwnerOnly(filepath.Join(dir, "CAP.md"), data)
+}
+
+// maxCapBackups bounds the .bak files a cap directory keeps. The export runs on
+// every save and every start, so an unbounded set would grow with the daemon's
+// uptime; three is enough to reach back past a mistaken edit.
+const maxCapBackups = 3
+
+// maxBackupSuffix bounds the copy counter of a backup name. freeBackupPath tries at
+// most 99 names, so a higher number in the directory was not written by this code
+// and is ignored rather than trusted as the newest.
+const maxBackupSuffix = 99
+
+// WriteBackup copies the bytes the export is about to replace to
+// <path>.bak-<label>. It is the last line of defence for content the row cannot
+// reproduce: a Purpose section, an unmodelled section, an unparseable file.
+//
+// The write goes through WriteOwnerOnly, so the copy is owner-only and refuses a
+// symlink target like every other cap write. The name carries a counter when the
+// plain one is taken: a link planted at CAP.md.bak-v3 must not be able to suppress
+// the copy just by existing, and a second export of the same revision must not
+// overwrite the first. Pruning removes only regular files, by revision, oldest
+// first.
+func WriteBackup(path string, data []byte, label string) error {
+	backupPath, err := freeBackupPath(path, label)
+	if err != nil {
+		return err
+	}
+	if err := WriteOwnerOnly(backupPath, data); err != nil {
+		return fmt.Errorf("backup cap file: %w", err)
+	}
+	pruneCapBackups(path)
+	return nil
+}
+
+// freeBackupPath returns an unused name of the form <path>.bak-<label>[-<n>], with n
+// one above every suffix already there. Anything sitting at a name — a leftover
+// copy, a planted symlink — is skipped rather than trusted, so the copy always
+// lands, and the counter never goes backwards, so the name order is the write
+// order.
+func freeBackupPath(path, label string) (string, error) {
+	base := path + ".bak-" + label
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return "", fmt.Errorf("backup cap file: %w", err)
+	}
+	prefix := filepath.Base(base) + "-"
+	highest := 0
+	for _, e := range entries {
+		if e.Name() == filepath.Base(base) {
+			// The plain name is the first copy of this label and ranks as one. Once
+			// it exists, the counter takes over — reusing it after a prune would put
+			// the newest copy at the oldest rank.
+			highest = 1
+			continue
+		}
+		if strings.HasPrefix(e.Name(), prefix) {
+			if suffix := backupSuffix(strings.TrimPrefix(e.Name(), prefix)); suffix > highest {
+				highest = suffix
+			}
+		}
+	}
+	if highest == 0 {
+		return base, nil
+	}
+	for n := highest + 1; n <= highest+99; n++ {
+		candidate := fmt.Sprintf("%s-%d", base, n)
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("backup cap file: no free name for %s", base)
+}
+
+// backupSuffix reads the "-<n>" counter of a backup name ("" -> 0, "2" -> 2). A
+// value outside the range this code writes is ignored: a planted
+// "CAP.md.bak-v3-999999999" must not move the counter (or the prune's rank) to a
+// number no writer produced.
+func backupSuffix(rest string) int {
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 0 || n > maxBackupSuffix {
+		return 0
+	}
+	return n
+}
+
+func pruneCapBackups(path string) {
+	dir := filepath.Dir(path)
+	prefix := filepath.Base(path) + ".bak-"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type backup struct {
+		name   string
+		seq    int
+		suffix int
+	}
+	var backups []backup
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		// WriteOwnerOnly writes its temp next to the target, so a concurrent backup
+		// leaves a "<name>.tmp" here. Counting it would let the prune delete a copy
+		// that is still being written.
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		seq, suffix := backupRank(strings.TrimPrefix(e.Name(), prefix))
+		backups = append(backups, backup{name: e.Name(), seq: seq, suffix: suffix})
+	}
+	if len(backups) <= maxCapBackups {
+		return
+	}
+	// The label names the revision the copy was taken from and the suffix counts the
+	// copies taken at that revision, so both together are the write order. It is read
+	// off the name, not the mtime: a burst of exports within one timestamp tick would
+	// otherwise keep a random subset — possibly the copy it just wrote.
+	sort.Slice(backups, func(i, j int) bool {
+		if backups[i].seq != backups[j].seq {
+			return backups[i].seq > backups[j].seq
+		}
+		return backups[i].suffix > backups[j].suffix
+	})
+	for _, b := range backups[maxCapBackups:] {
+		if err := os.Remove(filepath.Join(dir, b.name)); err != nil {
+			log.Printf("capfile: prune backup %s: %v", b.name, err)
+		}
+	}
+}
+
+// backupRank reads a backup label ("v12" -> 12/0, "v12-3" -> 12/3, "unparsed" ->
+// -1/0). The revision is the label's number, the suffix its copy counter; a label
+// that names no revision sorts as the oldest there is.
+func backupRank(label string) (seq, suffix int) {
+	if !strings.HasPrefix(label, "v") {
+		return -1, 0
+	}
+	digits := strings.TrimPrefix(label, "v")
+	if cut := strings.IndexByte(digits, '-'); cut >= 0 {
+		return atoi(digits[:cut]), backupSuffix(digits[cut+1:])
+	}
+	return atoi(digits), 0
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 // WriteOwnerOnly replaces path with data atomically and refuses to follow a
@@ -303,21 +536,21 @@ func ReadNoFollow(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxCapFileSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxCapFileSize+1))
 	if err != nil {
 		return nil, err
 	}
 	// A cap file is a document of a few kilobytes. The limit keeps a planted file
 	// from turning the export or the install into an allocation nobody asked for.
-	if len(data) > maxCapFileSize {
-		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxCapFileSize)
+	if len(data) > MaxCapFileSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, MaxCapFileSize)
 	}
 	return data, nil
 }
 
-// maxCapFileSize bounds the read of a cap file. The bundled bodies are a few
+// MaxCapFileSize bounds the read of a cap file. The bundled bodies are a few
 // kilobytes, and the largest one is far below this.
-const maxCapFileSize = 4 << 20
+const MaxCapFileSize = 4 << 20
 
 // openRegularNoFollow opens an existing cap file for reading or writing and refuses
 // anything that is not a plain, singly linked regular file.

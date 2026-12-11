@@ -196,6 +196,13 @@ func (h *Handler) checkOneDoneVerify(agent storage.Agent) {
 
 	content := h.readAgentScratchpad(agent)
 	claim := content != "" && hasDoneClaim(content)
+	// A report a rework instruction superseded still carries the old DONE claim, and
+	// relaying "prove all seven phases" into an agent that was just sent back to
+	// Phase 3 would contradict the orchestrator. The binding is the same one the DONE
+	// gate reads, so both layers stay silent until a new report arrives.
+	if claim && h.reportIsSupersededByRework(agent) {
+		claim = false
+	}
 	// Only an agent this layer tracks or one that just claimed DONE can act here;
 	// every other running yesloop agent would pay for the child lookup every tick
 	// (two sqlite3 spawns) without a decision hanging on it.
@@ -331,6 +338,32 @@ func (h *Handler) refireOrNudge(agent storage.Agent, state *yesloopDoneVerifySta
 	}
 	state.lastRelayAt = time.Now()
 	return doneVerifyActionRelay, ""
+}
+
+// reportIsSupersededByRework reports whether the agent's report is the one a rework
+// instruction reset. It reads the report section, so it stays outside every state
+// lock: the ladder tick holds its mutex only for the map, never for a store call.
+func (h *Handler) reportIsSupersededByRework(agent storage.Agent) bool {
+	binding, bound := h.doneReworkBinding(agent.ID)
+	if !bound {
+		return false
+	}
+	report, err := h.verifyReport(agent)
+	if err != nil {
+		return false
+	}
+	digest, hasText := verifyReportDigest(report)
+	return hasText && binding == digest
+}
+
+// forgetDoneVerifyLadder drops the ladder's verdict for an agent whose DONE a rework
+// instruction superseded. The next claim starts at NOT_DONE; while the superseded
+// report still stands, reportIsSupersededByRework suppresses that claim, so nothing
+// is relayed until a new report arrives.
+func forgetDoneVerifyLadder(agentID string) {
+	yesloopDoneVerifyAgentsMu.Lock()
+	defer yesloopDoneVerifyAgentsMu.Unlock()
+	delete(yesloopDoneVerifyAgents, agentID)
 }
 
 // doneVerifyHasState reports whether the layer already holds state for this

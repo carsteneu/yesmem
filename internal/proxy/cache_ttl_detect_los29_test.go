@@ -67,7 +67,7 @@ func TestServer_RecordCacheResponseMovesSawtoothPauseThreshold(t *testing.T) {
 	}
 
 	// Behaviour: a 10 minute idle thread below the token threshold is not a pause.
-	s.sawtoothTrigger.UpdateAfterResponse("opencode:ses_los29A", 50000, 10)
+	s.sawtoothTrigger.UpdateAfterResponse("opencode:ses_los29A", 50000, 10, false)
 	s.sawtoothTrigger.mu.Lock()
 	s.sawtoothTrigger.lastRequestTime["opencode:ses_los29A"] = time.Now().Add(-10 * time.Minute)
 	s.sawtoothTrigger.mu.Unlock()
