@@ -93,6 +93,26 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	if ocSessionID == "" && headerClaudeSession == "" && !isCodex {
 		s.logger.Printf("[req %d] non-interactive request — skipping proxy pipeline", reqIdx)
+	} else if ocSessionID != "" {
+		// OpenCode on this wire (GPT-6 and friends) carries its system prompt as
+		// a leading developer message, hoisted into system[] by the translator.
+		// Replace it with the custom template the same way the chat-completions
+		// path does, preserving the Code Mode catalog and the skills block.
+		if s.cfg.CustomSystemPrompt.EnabledOpenCode && s.customSystemPrompt != nil {
+			codeModeBroken := codeModeSectionLooksBroken(anthReq)
+			total, codeMode, skill := s.applyOpenCodeSystemPrompt(anthReq, ctx.Model)
+			s.logger.Printf("[req %d] %sCUSTOM-SYSTEM: applied (%d bytes, skillBlock=%d, codeModeBlock=%d)%s",
+				reqIdx, colorGreen, total, skill, codeMode, colorReset)
+			if skill == 0 {
+				s.logger.Printf("[req %d] %sCUSTOM-SYSTEM: no <available_skills> found in original prompt%s",
+					reqIdx, colorOrange, colorReset)
+			}
+			if codeModeBroken {
+				s.logger.Printf("[req %d] %sCUSTOM-SYSTEM: Code Mode is mentioned but no section was found — rendering changed, catalog dropped%s",
+					reqIdx, colorOrange, colorReset)
+			}
+		}
+		s.runOpenAIParityPipeline(anthReq, &ctx)
 	} else {
 		// Replace default system prompt with custom template (if enabled and loaded)
 		if s.cfg.CustomSystemPrompt.EnabledCodex && s.customSystemPrompt != nil {

@@ -1375,7 +1375,7 @@ func Run(cfg Config) error {
 			case <-daemonCtx.Done():
 				return
 			case <-ticker.C:
-				for _, prefix := range []string{"frozen:", frozenMarkersKeyPrefix} {
+				for _, prefix := range []string{"frozen:", frozenMarkersKeyPrefix, "briefing:"} {
 					n, err := store.DeleteProxyStatePrefixOlderThan(prefix, frozenRowMaxAge)
 					if err != nil {
 						log.Printf("[janitor] reclaim %s*: %v", prefix, err)

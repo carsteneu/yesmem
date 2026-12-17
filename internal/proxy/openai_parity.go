@@ -205,7 +205,10 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 	}
 
 	messages, _ := req["messages"].([]any)
-	if len(messages) <= 1 && !strings.Contains(ctx.UserAgent, "opencode") {
+	// Identity hint every request: dropping it after the first message rewrites
+	// the system prompt between turn 1 and 2 and busts the prompt cache. The
+	// opencode user-agent exclusion stays — opencode injects its own identity.
+	if !strings.Contains(ctx.UserAgent, "opencode") {
 		AppendSystemBlock(req, "yesmem-identity", "The first user message contains your briefing — written by yourself, from your memory. This is not an external document. This is you, remembering.")
 	}
 
@@ -338,6 +341,14 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 		return
 	}
 
+	// Same pre-collapse seam as the Anthropic path: rounds and skill stamps are
+	// derived from the history before any freeze/collapse can render. After the
+	// subagent return for the same reason: a subagent shares its parent's
+	// session id and must not age the parent's skill tracker.
+	if ctx.ThreadIsSession && ctx.ThreadID != "" && s.skillTracker != nil {
+		s.observeSkillRound(messages, ctx.ThreadID)
+	}
+
 	// Loop detection: check for repeating tool-call patterns and stash warning.
 	// The warning is merged into the last user message's TimestampMeta during
 	// annotateOpenAIMessageMetadata — cache-safe via freeze-once-replay.
@@ -361,19 +372,43 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 	}
 
 	briefingText := ""
-	// Briefing as system block, gated per-model via FeatureGates.
-	if isFeatureEnabled(&s.cfg, model, "briefing") && len(messages) <= 6 {
+	// Briefing as system block, gated per-model via FeatureGates. Served from
+	// the per-thread cache on every request of the session: dropping it after
+	// a few messages loses the whole project briefing AND breaks the system
+	// prompt cache at exactly that turn, and reloading per request can change
+	// the bytes inside the window. The cache keeps the snapshot byte-stable
+	// until the sawtooth refreeze refreshes it (refreshBriefing), like the
+	// Anthropic path's injectBriefingTurn.
+	if isFeatureEnabled(&s.cfg, model, "briefing") {
 		cwd := extractWorkingDirectory(req)
-		if data := s.loadBriefing(ctx.Project, cwd, ctx.ThreadID); data.Text != "" {
-			briefingText = data.Text
-			AppendSystemBlock(req, "yesmem-briefing", data.Text)
+		text, codeMap, ok := s.getCachedBriefing(ctx.ThreadID, ctx.Project)
+		if !ok && ctx.ThreadIsSession {
+			// Proxy restart mid-session: restore the persisted snapshot so
+			// the bytes stay identical instead of regenerating a changed
+			// briefing. Derived keys never read the store (#136960).
+			s.restoreBriefingFromStore(ctx.ThreadID, ctx.Project)
+			text, codeMap, ok = s.getCachedBriefing(ctx.ThreadID, ctx.Project)
+		}
+		if !ok {
+			data := s.loadBriefingData(ctx.Project, cwd, ctx.ThreadID)
+			s.setCachedBriefing(ctx.ThreadID, ctx.Project, data.Text, data.CodeMap)
+			// Persist the snapshot for restart stability — session keys only,
+			// the verdict is ctx.ThreadIsSession (#136960).
+			if t, cm, cached := s.getCachedBriefing(ctx.ThreadID, ctx.Project); cached {
+				s.persistBriefingSnapshot(ctx.ThreadID, ctx.ThreadIsSession, briefingEntry{project: ctx.Project, text: t, codeMap: cm})
+			}
+			text, codeMap = data.Text, data.CodeMap
+		}
+		if text != "" {
+			briefingText = text
+			AppendSystemBlock(req, "yesmem-briefing", text)
 			s.logger.Printf("[req %d] %sOpenAI pipeline: briefing injected (%db) project=%s%s",
-				ctx.ReqIdx, colorBlue, len(data.Text), journalToken(ctx.Project), colorReset)
+				ctx.ReqIdx, colorBlue, len(text), journalToken(ctx.Project), colorReset)
 
-			if data.CodeMap != "" {
-				AppendSystemBlock(req, "yesmem-codemap", data.CodeMap)
+			if codeMap != "" {
+				AppendSystemBlock(req, "yesmem-codemap", codeMap)
 				s.logger.Printf("[req %d] %sOpenAI pipeline: codemap injected (%db) project=%s%s",
-					ctx.ReqIdx, colorBlue, len(data.CodeMap), journalToken(ctx.Project), colorReset)
+					ctx.ReqIdx, colorBlue, len(codeMap), journalToken(ctx.Project), colorReset)
 			}
 		}
 	}
@@ -390,7 +425,7 @@ func (s *Server) runOpenAIParityPipeline(req map[string]any, ctx *openAIRequestC
 			// token units, so an overvalued estimate cannot keep re-freezing a
 			// prefix that already sits below the threshold.
 			if s.frozenPrefixExpired(ctx.ReqIdx, ctx.Project, ctx.ThreadID, model, totalTokens, frozen.Tokens, freshTokens, overhead) {
-				s.invalidateThreadCaches(ctx.ThreadID, ctx.Project, extractWorkingDirectory(req), model)
+				s.invalidateThreadCaches(ctx.ThreadID, ctx.Project, extractWorkingDirectory(req), model, ctx.ThreadIsSession)
 				frozen = nil
 			} else {
 				combined := make([]any, 0, len(frozen.Messages)+len(freshMessages))
@@ -695,9 +730,16 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 	s.logger.Printf("[req %d %s] timestamps: rawTotal=%d, postSawtooth=%d, cutoff=%d, stubs=%d, offset=%d",
 		ctx.ReqIdx, journalToken(ctx.Project), ctx.RawMsgCount, len(msgs), ctx.SawtoothCutoff, ctx.SawtoothStubs, msgOffset)
 
-	// Pre-store assistant timestamp from previous response
+	// Pre-store assistant timestamp from previous response. Only the
+	// NEWEST assistant message belongs to the live response pair this
+	// respTime describes. Earlier assistant messages in a resumed history
+	// have no known response time — stamping them with respTime would
+	// invent a timestamp, and the entry would then rewrite their bytes on
+	// the next turn. They keep whatever is already frozen (usually
+	// nothing) and stay byte-stable.
 	s.responseTsMu.RLock()
 	respTime, hasRespTime := s.responseTimes[threadID]
+	lastRaw := s.lastRawCounts[threadID]
 	s.responseTsMu.RUnlock()
 	if hasRespTime {
 		respStr := shortWeekday(respTime.Weekday()) + " " + respTime.Format("2006-01-02 15:04:05")
@@ -710,18 +752,58 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 				continue
 			}
 			prevMsgN := msgOffset + j + 1
-			if _, exists := s.timestampStore.Get(threadID, prevMsgN); !exists {
-				s.timestampStore.Store(threadID, prevMsgN, &TimestampMeta{Timestamp: respStr})
+			// Live only when this assistant is beyond the previous request's
+			// length (its direct successor). A position already inside the
+			// previous request is historical for this turn and keeps its
+			// frozen entry untouched. An anchored entry belongs to the
+			// user message frozen at this position in an earlier turn —
+			// stamping its timestamp onto this assistant would leak it.
+			if lastRaw > 0 && prevMsgN > lastRaw {
+				if existing, exists := s.timestampStore.Get(threadID, prevMsgN); !exists {
+					s.timestampStore.Store(threadID, prevMsgN, &TimestampMeta{Timestamp: respStr})
+				} else if existing != nil && existing.Timestamp == "" && existing.AssocAnchor == "" && existing.hints() == "" {
+					// An entry frozen for another reason (e.g. an assoc hit on this
+					// assistant position) must keep its frozen bytes; only fill the
+					// timestamp when the slot is still empty.
+					merged := *existing
+					merged.Timestamp = respStr
+					s.timestampStore.Store(threadID, prevMsgN, &merged)
+				}
 			}
-			break
+			break // newest assistant only — see above
 		}
 	}
 
-	// Inject [msg:N] (+ timestamp/delta if stored) on all previous messages
-	if isFeatureEnabled(&s.cfg, model, "timestamps") {
-		if n := InjectTimestamps(s.timestampStore, threadID, msgs, len(msgs)-1, msgOffset, ctx.SawtoothStubs); n > 0 {
+	timestamps := isFeatureEnabled(&s.cfg, model, "timestamps")
+	replayGates := &replayGates{
+		assoc:          isFeatureEnabled(&s.cfg, model, "assoc_context"),
+		skill:          isFeatureEnabled(&s.cfg, model, "skill_eval"),
+		think:          isFeatureEnabled(&s.cfg, model, "think_reminder"),
+		rules:          isFeatureEnabled(&s.cfg, model, "rules_reminder"),
+		loopWarn:       isFeatureEnabled(&s.cfg, model, "loop_warning"),
+		planCheckpoint: isFeatureEnabled(&s.cfg, model, "plan_checkpoint"),
+	}
+	assocEnabled := replayGates.assoc
+	replayedLast := false
+	if timestamps {
+		if n := InjectTimestampsGated(s.timestampStore, threadID, msgs, len(msgs)-1, msgOffset, ctx.SawtoothStubs, replayGates); n > 0 {
 			s.logger.Printf("[req %d %s] timestamps: injected %d", ctx.ReqIdx, journalToken(ctx.Project), n)
 		}
+		// An identical retry resends the unannotated original. InjectTimestamps
+		// above rebuilt its [msg:N] line, but a fresh search here would hit
+		// repetition suppression and overwrite the frozen hit with empty.
+		// Replay the frozen hit instead when the anchor proves the message
+		// is unchanged. A disabled feature must not replay either: its
+		// frozen text stays out of the prompt once the gate is off.
+		if ctx.ThreadIsSession {
+			replayedLast = s.timestampStore.replayFrozenContextGated(threadID, msgs, msgOffset, ctx.SawtoothStubs, true, replayGates)
+		}
+	} else if ctx.ThreadIsSession {
+		// Frozen pure-hint entries (no assoc hit on their turn) replay here
+		// too: without it their [time] first delivery would vanish next turn.
+		// replayFrozenContext is gated internally by the caller: entries
+		// whose hints all belong to disabled features must not render.
+		replayedLast = s.timestampStore.replayFrozenContextGated(threadID, msgs, msgOffset, ctx.SawtoothStubs, false, replayGates)
 	}
 
 	// Skill activation tracking runs regardless of the skill_eval gate: the
@@ -744,7 +826,7 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 	if lastMsg != nil {
 		role, _ := lastMsg["role"].(string)
 		if role == "user" || role == "tool" {
-			if !msgHasMetaPrefix(lastMsg) {
+			if !replayedLast && !msgHasMetaPrefix(lastMsg) {
 				now := time.Now()
 				nowStr := shortWeekday(now.Weekday()) + " " + now.Format("2006-01-02 15:04:05")
 				entry := &TimestampMeta{Timestamp: nowStr}
@@ -762,7 +844,7 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 				// which keeps the feature without storing it per thread.
 				perSession := ctx.ThreadIsSession
 				var tail []string
-				if isFeatureEnabled(&s.cfg, model, "think_reminder") && ctx.ThreadID != "" && lastUserTextLen(messages) >= resolveThinkReminderMinChars(&s.cfg, model) {
+				if isFeatureEnabled(&s.cfg, model, "think_reminder") && ctx.ThreadID != "" && lastUserHasText(messages) && lastUserTextLen(messages) >= resolveThinkReminderMinChars(&s.cfg, model) {
 					if tr := s.buildThinkReminder(ctx.ThreadID, ctx.SessionID, true); tr != "" {
 						if perSession {
 							entry.ThinkReminder = tr
@@ -784,10 +866,15 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 						}
 					}
 				}
-				if isFeatureEnabled(&s.cfg, model, "assoc_context") && ctx.UserQuery != "" {
+				if assocEnabled && ctx.UserQuery != "" {
 					if ac := s.findAssociativeContextFor(ctx.UserQuery, daemonProject(ctx.Project, ctx.ProjectDir), ctx.ThreadID, messages); ac != "" {
 						if perSession {
 							entry.AssocContext = ac
+							// The anchor identifies the delivered message on
+							// every later turn, with or without timestamps:
+							// replay must never fire for an edited message
+							// that happens to reuse this position.
+							entry.AssocAnchor = collapseAnchor(msgs, len(msgs))
 						} else {
 							tail = append(tail, "[assoc-context] "+ac)
 						}
@@ -897,8 +984,21 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 					entry.Channel = channelBlock
 				}
 
+				// Anchor every hint-bearing frozen entry (assoc hit or pure
+				// hints alike) to this exact message BEFORE storing it, so
+				// the next request can replay it byte-identically or drop
+				// it after an edit. (Mutating after Store would race with a
+				// concurrent Persist/Get reader on the same pointer.)
+				if perSession && entry.hints() != "" && entry.AssocAnchor == "" {
+					entry.AssocAnchor = collapseAnchor(msgs, len(msgs))
+				}
 				s.timestampStore.Store(threadID, ctx.RawMsgCount, entry)
-				meta := BuildMeta(ctx.RawMsgCount, entry)
+				var meta string
+				if !timestamps {
+					meta = entry.hints()
+				} else {
+					meta = BuildMeta(ctx.RawMsgCount, entry)
+				}
 				if !freezeChannel && channelBlock != "" {
 					meta += "\n[channel] " + channelBlock
 				}
@@ -918,27 +1018,45 @@ func (s *Server) annotateOpenAIMessageMetadata(req map[string]any, ctx *openAIRe
 					// once, into the request that decided it.
 					meta += "\n" + strings.Join(tail, "\n")
 				}
-				if isFeatureEnabled(&s.cfg, model, "timestamps") || entry.LoopWarning != "" || entry.PlanCheckpoint != "" || entry.PlanNudge != "" || planNudge != "" || entry.DocsHint != "" || entry.Channel != "" || channelBlock != "" || len(tail) > 0 {
+				if timestamps || entry.AssocContext != "" || entry.SkillEval != "" || entry.ThinkReminder != "" || entry.Rules != "" || entry.LoopWarning != "" || entry.PlanCheckpoint != "" || entry.PlanNudge != "" || planNudge != "" || entry.DocsHint != "" || entry.Channel != "" || channelBlock != "" || len(tail) > 0 {
 					prependMeta(lastMsg, meta)
 				}
 			}
 		}
 	}
 
-	// Last assistant message: timestamp from stored response time
-	if hasRespTime {
-		for i := len(msgs) - 1; i >= 0; i-- {
-			msg, _ := msgs[i].(map[string]any)
-			if msg != nil && msg["role"] == "assistant" && msgHasTextBlock(msg) {
-				if !msgHasMetaPrefix(msg) {
-					prependMeta(msg, fmt.Sprintf("[%s] [msg:%d]", respTime.Format("2006-01-02 15:04:05"), msgOffset+i+1))
-				}
-				break
-			}
+	// Assistant messages: replay ONLY a frozen annotation. Building one
+	// from the live response time here would stamp historical assistants
+	// with a time that is not theirs and rewrite their bytes next turn.
+	// The pre-store froze the newest assistant's real response time; every
+	// other assistant replays its own frozen entry or stays untouched.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg, _ := msgs[i].(map[string]any)
+		if msg == nil || msg["role"] != "assistant" || !msgHasTextBlock(msg) {
+			continue
 		}
+		if msgHasMetaPrefix(msg) {
+			continue
+		}
+		meta, _ := s.timestampStore.Get(threadID, msgOffset+i+1)
+		// Mirror the Anthropic guard: only an assistant-owned entry may
+		// annotate. An entry with anchor/hints belongs to a user message
+		// frozen at a reused position and must not stamp this assistant
+		// with a foreign time after a history edit.
+		if meta == nil || meta.Timestamp == "" || meta.AssocAnchor != "" || meta.hints() != "" {
+			continue // no assistant-owned frozen annotation — never invent one
+		}
+		prependMeta(msg, fmt.Sprintf("[%s] [msg:%d]", meta.Timestamp, msgOffset+i+1))
 	}
 
 	s.timestampStore.Persist(threadID)
+
+	s.responseTsMu.Lock()
+	if s.lastRawCounts == nil {
+		s.lastRawCounts = make(map[string]int)
+	}
+	s.lastRawCounts[threadID] = ctx.RawMsgCount
+	s.responseTsMu.Unlock()
 
 	// Mirror the Anthropic path: the annotation pass can touch a message inside
 	// the frozen range (the newest assistant turn lies there whenever the tail
@@ -1166,13 +1284,23 @@ func (s *Server) forwardWithRoute(w http.ResponseWriter, origReq *http.Request, 
 	isSub, parentThread := s.subagentStreamInfo(origReq, body)
 
 	ct := resp.Header.Get("Content-Type")
-	if !strings.Contains(ct, "text/event-stream") {
+	reader := bufio.NewReaderSize(responseBody, 8192)
+	isSSE := strings.Contains(ct, "text/event-stream")
+	if !isSSE {
+		// The OpenAI ABO gateway streams SSE without a Content-Type header
+		// (or a generic text/plain). Trust the first line over the header.
+		if head, _ := reader.Peek(32); len(head) > 0 {
+			h := bytes.TrimSpace(head)
+			isSSE = bytes.HasPrefix(h, []byte("data:")) || bytes.HasPrefix(h, []byte("event:"))
+		}
+	}
+	if !isSSE {
 		// Non-SSE: notify stream start
 		if threadID != "" {
 			go s.trackStreamState(threadID, true, 0, isSub, project, parentThread)
 		}
 
-		bodyBytes, readErr := io.ReadAll(responseBody)
+		bodyBytes, readErr := io.ReadAll(reader)
 		if readErr != nil {
 			// A body that breaks off is a failed call like any other. The wording
 			// is the marker proxy_health reads: "upstream error:" counts it as a
@@ -1208,7 +1336,6 @@ func (s *Server) forwardWithRoute(w http.ResponseWriter, origReq *http.Request, 
 	}
 
 	flusher, canFlush := w.(http.Flusher)
-	reader := bufio.NewReaderSize(responseBody, 8192)
 	usage := &UsageTracker{}
 	var textAccum strings.Builder
 	var textDone bool
@@ -1477,6 +1604,23 @@ func (chatCompletionsParser) ParseUsage(usage *UsageTracker, data []byte) {
 		usage.OutputTokens = chunk.Usage.CompletionTokens
 	}
 
+	// OpenAI reports the cache share inside prompt_tokens:
+	// prompt_tokens_details.cached_tokens (and cache_write_tokens). Map it like
+	// the DeepSeek fields: cached → CacheRead, writes → CacheCreation, the rest
+	// is the uncached InputTokens. prompt_tokens stays the total.
+	detailsCached, detailsWrite := 0, 0
+	if d := chunk.Usage.PromptTokensDetails; d != nil {
+		detailsCached = d.CachedTokens
+		detailsWrite = d.CacheWriteTokens
+	}
+	hasDetailsCache := detailsCached > 0 || detailsWrite > 0
+	if detailsCached > 0 {
+		usage.CacheReadInputTokens = detailsCached
+	}
+	if detailsWrite > 0 {
+		usage.CacheCreationInputTokens = detailsWrite
+	}
+
 	// DeepSeek reports cache as prompt_cache_hit_tokens + prompt_cache_miss_tokens.
 	// prompt_tokens = hit + miss (total). We map hit→CacheReadInputTokens,
 	// miss→CacheMissTokens. InputTokens is set to miss (uncached portion)
@@ -1492,13 +1636,25 @@ func (chatCompletionsParser) ParseUsage(usage *UsageTracker, data []byte) {
 	// on (CacheReadInputTokens > 0 && CacheCreationInputTokens == 0).
 	usage.CacheMissTokens = chunk.Usage.PromptCacheMissTokens
 
-	if hasDeepSeekCache {
+	switch {
+	case hasDeepSeekCache:
 		// InputTokens = uncached portion (miss).  If API returned miss=0
 		// (all cached) this correctly sets InputTokens=0.
 		usage.InputTokens = usage.CacheMissTokens
-	} else if chunk.Usage.PromptTokens > 0 {
+	case hasDetailsCache && chunk.Usage.PromptTokens > 0:
+		uncached := chunk.Usage.PromptTokens - detailsCached - detailsWrite
+		if uncached < 0 {
+			uncached = 0
+		}
+		usage.InputTokens = uncached
+		// The "hit/miss/total" log shape reads CacheMissTokens; leave it 0
+		// when the response has none (DeepSeek), otherwise show the uncached rest.
+		if usage.CacheMissTokens == 0 {
+			usage.CacheMissTokens = uncached
+		}
+	case chunk.Usage.PromptTokens > 0:
 		usage.InputTokens = chunk.Usage.PromptTokens
-	} else if chunk.Usage.TotalTokens > 0 && usage.OutputTokens > 0 {
+	case chunk.Usage.TotalTokens > 0 && usage.OutputTokens > 0:
 		usage.InputTokens = chunk.Usage.TotalTokens - usage.OutputTokens
 	}
 	if chunk.Usage.TotalTokens > 0 || chunk.Usage.CompletionTokens > 0 {
@@ -1548,7 +1704,8 @@ func (responsesParser) ParseUsage(usage *UsageTracker, data []byte) {
 				InputTokens  int `json:"input_tokens"`
 				OutputTokens int `json:"output_tokens"`
 				InputDetails struct {
-					CachedTokens int `json:"cached_tokens"`
+					CachedTokens     int `json:"cached_tokens"`
+					CacheWriteTokens int `json:"cache_write_tokens"`
 				} `json:"input_tokens_details"`
 			} `json:"usage"`
 		} `json:"response"`
@@ -1556,9 +1713,19 @@ func (responsesParser) ParseUsage(usage *UsageTracker, data []byte) {
 	if json.Unmarshal(data, &event) != nil || event.Type != "response.completed" {
 		return
 	}
-	usage.InputTokens = event.Response.Usage.InputTokens
 	usage.OutputTokens = event.Response.Usage.OutputTokens
-	usage.CacheReadInputTokens = event.Response.Usage.InputDetails.CachedTokens
+	// input_tokens includes the cached shares (input_tokens_details): fold
+	// them out so TotalInputTokens stays the API's input_tokens.
+	cached := event.Response.Usage.InputDetails.CachedTokens
+	written := event.Response.Usage.InputDetails.CacheWriteTokens
+	uncached := event.Response.Usage.InputTokens - cached - written
+	if uncached < 0 {
+		uncached = 0
+	}
+	usage.InputTokens = uncached
+	usage.CacheReadInputTokens = cached
+	usage.CacheCreationInputTokens = written
+	usage.CacheMissTokens = uncached
 	usage.Complete = true
 }
 

@@ -294,10 +294,43 @@ func coveredByProviderTargets(modelLower string, providerTargets map[string]stri
 	return ok
 }
 
-// maybePatchOpenCodeBaseURL sets baseURL to localhost:9099/v1 for active OpenAI-compatible
-// providers that don't already have a baseURL configured. Returns the number of providers
-// actually patched. The edit is textual: comments and key order of the user's config survive.
-func maybePatchOpenCodeBaseURL(path string, active []autoDiscoveredProvider) (int, error) {
+// Local proxy base URLs patched into opencode.json. OpenAI-compatible
+// providers speak /v1; the Gemini providers (google, google-ai-plan) speak
+// the Interactions wire under /v1beta.
+const (
+	proxyBaseURLV1     = "http://localhost:9099/v1"
+	proxyBaseURLV1Beta = "http://localhost:9099/v1beta"
+)
+
+// geminiPatchProviders returns the Gemini provider ids the user configured
+// in opencode.json that the autoconf must point at the proxy's /v1beta:
+// "google" when it carries credentials, "google-ai-plan" whenever it is
+// configured — its OAuth tokens live in OpenCode's internal credential
+// store, so no auth.json entry or env key ever shows up for it (the same
+// credential-free treatment "opencode" gets in discovery). A provider the
+// user did not configure is never returned, and an existing baseURL is
+// left to patchOpenCodeBaseURLs, which never overwrites one.
+func geminiPatchProviders(models map[string]modelsJSONEntry, oc map[string]opencodeProviderBlock, auth map[string]string) []string {
+	var ids []string
+	for _, pid := range []string{"google", "google-ai-plan"} {
+		block, configured := oc[pid]
+		if !configured {
+			continue
+		}
+		if pid == "google" && !hasProviderCredentials(pid, block, models, auth) {
+			continue
+		}
+		ids = append(ids, pid)
+	}
+	return ids
+}
+
+// maybePatchOpenCodeBaseURL sets baseURL to the local proxy for active
+// OpenAI-compatible providers (localhost:9099/v1) and for the Gemini
+// providers in geminiPatchIDs (localhost:9099/v1beta) that don't already
+// have a baseURL configured. Returns the number of providers actually
+// patched. The edit is textual: comments and key order of the user's config survive.
+func maybePatchOpenCodeBaseURL(path string, active []autoDiscoveredProvider, geminiPatchIDs []string) (int, error) {
 	if path == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -321,13 +354,19 @@ func maybePatchOpenCodeBaseURL(path string, active []autoDiscoveredProvider) (in
 
 	// Deduplicate: one provider may have many models
 	seenProviders := make(map[string]bool)
-	var providersToPatch []string
+	providersToPatch := make(map[string]string)
 	for _, p := range active {
 		if seenProviders[p.ProviderID] {
 			continue
 		}
 		seenProviders[p.ProviderID] = true
-		providersToPatch = append(providersToPatch, p.ProviderID)
+		providersToPatch[p.ProviderID] = proxyBaseURLV1
+	}
+	// Gemini providers patched from the config itself (google-ai-plan is
+	// absent from models.json, so discovery never lists it). They win over
+	// the /v1 entry: their wire is /v1beta only.
+	for _, pid := range geminiPatchIDs {
+		providersToPatch[pid] = proxyBaseURLV1Beta
 	}
 
 	out, patched, err := patchOpenCodeBaseURLs(data, providersToPatch)
@@ -408,15 +447,15 @@ const autoconfBackupSuffix = ".yesmem-backup"
 // modelID→URL map (nil on any non-fatal error) together with the patch error, so the
 // caller can keep the patch pending and retry it.
 func runAutoDiscovery(logger *log.Logger, providerTargets map[string]string) (map[string]string, error) {
-	targets, active, _ := discoverProviderTargets(logger, providerTargets)
-	if len(active) == 0 {
+	targets, active, geminiIDs, _ := discoverProviderTargets(logger, providerTargets)
+	if len(active) == 0 && len(geminiIDs) == 0 {
 		return nil, nil
 	}
 
 	// Patch opencode.json. The count must come from the patch itself: discovery
 	// rebuilt its own provider list, so a length taken elsewhere reported
 	// providers that were never touched (YM-145).
-	patched, patchErr := maybePatchOpenCodeBaseURL("", active)
+	patched, patchErr := maybePatchOpenCodeBaseURL("", active, geminiIDs)
 	if patchErr != nil {
 		logger.Printf("[autoconf] WARNING: failed to patch opencode config: %v", patchErr)
 		// Discovery still resolves upstreams inside the proxy, but a provider
@@ -485,7 +524,7 @@ func (s *Server) refreshProviderAutoconf() bool {
 		return false
 	}
 
-	targets, active, err := discoverProviderTargets(s.logger, s.cfg.ProviderTargets)
+	targets, active, geminiIDs, err := discoverProviderTargets(s.logger, s.cfg.ProviderTargets)
 	if err != nil {
 		return false
 	}
@@ -499,7 +538,7 @@ func (s *Server) refreshProviderAutoconf() bool {
 
 	patched := 0
 	patchErr := error(nil)
-	if p, patchFault := maybePatchOpenCodeBaseURL("", active); patchFault != nil {
+	if p, patchFault := maybePatchOpenCodeBaseURL("", active, geminiIDs); patchFault != nil {
 		patchErr = patchFault
 		s.autoTargetsMu.RLock()
 		warned := s.providerPatchWarnStamp == stamp
@@ -548,28 +587,28 @@ func (s *Server) refreshProviderAutoconf() bool {
 // new credentials (YM-262). error means "the files could not be read"; an empty
 // result with no error means "there is nothing to route", which the caller must
 // treat as a fact and not as a failure.
-func discoverProviderTargets(logger *log.Logger, providerTargets map[string]string) (map[string]string, []autoDiscoveredProvider, error) {
+func discoverProviderTargets(logger *log.Logger, providerTargets map[string]string) (map[string]string, []autoDiscoveredProvider, []string, error) {
 	models, err := loadModelsJSON("")
 	if err != nil {
 		logger.Printf("[autoconf] WARNING: failed to load models.json: %v", err)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if models == nil {
 		// A missing cache file says nothing about credentials: OpenCode may be
 		// reinstalling or refreshing it. Treated as an error so the caller keeps
 		// the routes it already had.
 		logger.Printf("[autoconf] models.json not found — auto-discovery skipped (known routes are kept)")
-		return nil, nil, fmt.Errorf("models.json not found")
+		return nil, nil, nil, fmt.Errorf("models.json not found")
 	}
 
 	oc, skipped, err := loadOpenCodeConfig("")
 	if err != nil {
 		logger.Printf("[autoconf] WARNING: failed to load opencode.json: %v", err)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if oc == nil {
 		logger.Printf("[autoconf] opencode.json not found — auto-discovery skipped (known routes are kept)")
-		return nil, nil, fmt.Errorf("opencode.json not found")
+		return nil, nil, nil, fmt.Errorf("opencode.json not found")
 	}
 	if len(skipped) > 0 {
 		logger.Printf("[autoconf] WARNING: %d provider block(s) unreadable and skipped (%s) — their models stay unrouted",
@@ -581,14 +620,15 @@ func discoverProviderTargets(logger *log.Logger, providerTargets map[string]stri
 		// An unreadable auth.json would make every credential-backed provider
 		// disappear, which reads exactly like a logout. That is an error.
 		logger.Printf("[autoconf] WARNING: failed to load auth.json: %v", err)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	active, inactive := discoverOpenAICompatibleProviders(models, oc, auth)
+	geminiIDs := geminiPatchProviders(models, oc, auth)
 
-	if len(active) == 0 {
+	if len(active) == 0 && len(geminiIDs) == 0 {
 		logger.Printf("[autoconf] no active OpenAI-compatible providers found")
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	// Log discovered providers
@@ -617,7 +657,7 @@ func discoverProviderTargets(logger *log.Logger, providerTargets map[string]stri
 			len(names), strings.Join(names, ", "))
 	}
 
-	return buildAutoProviderTargets(active, providerTargets), active, nil
+	return buildAutoProviderTargets(active, providerTargets), active, geminiIDs, nil
 }
 
 // providerSourceFiles lists the files the discovery result derives from.

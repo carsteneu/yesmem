@@ -283,16 +283,16 @@ func hasMetaInMessage(msg map[string]any, marker string) bool {
 // TimestampMeta entry. This is the core freeze-once-replay mechanism.
 func TestInjectTimestamps_WithPlanCheckpointAndDocsHint(t *testing.T) {
 	ts := NewTimestampStore()
+	msgs := []any{
+		map[string]any{"role": "user", "content": "first question"},
+	}
 	ts.Store("t1", 1, &TimestampMeta{
 		Timestamp:      "Sa 2026-07-04 12:00:00",
 		Delta:          "4s",
 		PlanCheckpoint: "[Plan Checkpoint]\nUpdate your plan.\n[/Plan Checkpoint]",
 		DocsHint:       "Du hast 15 indexed docs verfügbar.",
+		AssocAnchor:    collapseAnchor(msgs, 1),
 	})
-
-	msgs := []any{
-		map[string]any{"role": "user", "content": "first question"},
-	}
 
 	n := InjectTimestamps(ts, "t1", msgs, 1, 0, 0)
 	if n != 1 {
@@ -311,15 +311,15 @@ func TestInjectTimestamps_WithPlanCheckpointAndDocsHint(t *testing.T) {
 // markers coexist in the rendered metadata when the frozen entry has both.
 func TestInjectTimestamps_PlanCheckpointAlongsideLoopWarning(t *testing.T) {
 	ts := NewTimestampStore()
+	msgs := []any{
+		map[string]any{"role": "user", "content": "question"},
+	}
 	ts.Store("t1", 1, &TimestampMeta{
 		Timestamp:      "Sa 2026-07-04 12:00:00",
 		LoopWarning:    "[YesMem Loop Detection] looping",
 		PlanCheckpoint: "[Plan Checkpoint] Update[/Plan Checkpoint]",
+		AssocAnchor:    collapseAnchor(msgs, 1),
 	})
-
-	msgs := []any{
-		map[string]any{"role": "user", "content": "question"},
-	}
 
 	n := InjectTimestamps(ts, "t1", msgs, 1, 0, 0)
 	if n != 1 {
@@ -339,13 +339,6 @@ func TestInjectTimestamps_PlanCheckpointAlongsideLoopWarning(t *testing.T) {
 // replayed on follow-up requests that annotate earlier messages.
 func TestInjectTimestamps_ReplayPreservesPlanCheckpoint(t *testing.T) {
 	ts := NewTimestampStore()
-	ts.Store("t1", 3, &TimestampMeta{
-		Timestamp:      "Sa 2026-07-04 12:00:00",
-		Delta:          "5s",
-		PlanCheckpoint: "[Plan Checkpoint] Persistent[/Plan Checkpoint]",
-	})
-
-	// Simulate follow-up request: msg:1 (pass through), msg:2 (pass through), msg:3 (has frozen checkpoint)
 	msgs := []any{
 		map[string]any{"role": "user", "content": "old question"},     // msg:1
 		map[string]any{"role": "assistant", "content": "old answer"},  // msg:2 (skip)
@@ -353,6 +346,12 @@ func TestInjectTimestamps_ReplayPreservesPlanCheckpoint(t *testing.T) {
 		map[string]any{"role": "assistant", "content": "new answer"},  // msg:4 (skip)
 		map[string]any{"role": "user", "content": "current question"}, // msg:5 — current
 	}
+	ts.Store("t1", 3, &TimestampMeta{
+		Timestamp:      "Sa 2026-07-04 12:00:00",
+		Delta:          "5s",
+		PlanCheckpoint: "[Plan Checkpoint] Persistent[/Plan Checkpoint]",
+		AssocAnchor:    collapseAnchor(msgs, 3),
+	})
 
 	// Inject on positions 0-3 (exclude current = position 4)
 	n := InjectTimestamps(ts, "t1", msgs, 4, 0, 0)

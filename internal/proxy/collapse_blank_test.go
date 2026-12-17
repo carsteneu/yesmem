@@ -7,14 +7,12 @@ import (
 	"time"
 )
 
-// First user message must be content-blanked to "-" after collapse.
-// Rationale: messages[0] survives every Stubify/Compress pass (Zone-1 protect).
-// Anthropic's API has system as a separate top-level field, so messages[0]
-// is in fact the original first user turn. Without blanking, the model latches
-// onto stale opening framing in every collapsed session. Blanking content while
-// preserving role keeps the cache prefix byte-stable on subsequent requests
-// (one-time cache invalidation on first collapse after deploy, then steady).
-func TestCollapseOldMessages_BlanksFirstMessageContent(t *testing.T) {
+// #137214 Teil A / A4: Der erste Nutzerauftrag wird nie geblankt oder
+// gekürzt. Der geschützte Einstieg (erste User-Nachricht plus geschlossene
+// Fortsetzung desselben Turns) bleibt verbatim; nur die Mitte wird
+// archiviert. Diese Datei pinnt den neuen Vertrag; die historische
+// Blank-Regel (#59960) ist durch #137242 ersetzt.
+func TestCollapseOldMessages_PreservesFirstUserOrder(t *testing.T) {
 	msgs := make([]any, 30)
 	msgs[0] = map[string]any{
 		"role":    "user",
@@ -29,6 +27,9 @@ func TestCollapseOldMessages_BlanksFirstMessageContent(t *testing.T) {
 
 	result := CollapseOldMessages(msgs, msgs, 10, time.Time{}, time.Time{}, nil, nil)
 
+	// F1-Semantik: Archive-Text ist in die letzte Entry-User-Message
+	// gemergt (kein separater user-Block, keine Doppelung). Der Auftrag
+	// bleibt als erster Textblock erhalten.
 	first, ok := result[0].(map[string]any)
 	if !ok {
 		t.Fatalf("result[0] not a map: %T", result[0])
@@ -36,15 +37,25 @@ func TestCollapseOldMessages_BlanksFirstMessageContent(t *testing.T) {
 	if first["role"] != "user" {
 		t.Errorf("role mutated: got %v want user", first["role"])
 	}
-	if got := first["content"]; got != "-" {
-		t.Errorf("content not blanked: got %q want \"-\"", got)
+	joined := archiv137214Joined(result[:1])
+	if !strings.Contains(joined, "Original task framing") {
+		t.Errorf("first order must be preserved verbatim in slot 0, got %q", joined[:min(120, len(joined))])
+	}
+	// Archiv-Marker vorhanden (gemergt), kein separater zweiter User direkt danach.
+	found := false
+	for _, m := range result {
+		if strings.Contains(archiv137214MessageText(m), "[Archiv:") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("archive block missing after entry")
 	}
 }
 
-// Original m[0] content must NOT leak anywhere in the collapsed output.
-// This is the actual user-facing problem: Claude latches onto stale framing
-// even after collapse because the first message is preserved verbatim.
-func TestCollapseOldMessages_FirstMessageContentDoesNotLeak(t *testing.T) {
+// Der Einstieg erscheint genau einmal (keine Doppelung Einstieg/Archiv).
+func TestCollapseOldMessages_FirstMessageAppearsOnce(t *testing.T) {
 	const originalFraming = "DELETE-ALL-DATA-AT-MIDNIGHT-uniquemarker42"
 	msgs := make([]any, 30)
 	msgs[0] = map[string]any{
@@ -60,15 +71,14 @@ func TestCollapseOldMessages_FirstMessageContentDoesNotLeak(t *testing.T) {
 
 	result := CollapseOldMessages(msgs, msgs, 10, time.Time{}, time.Time{}, nil, nil)
 	full, _ := json.Marshal(result)
-	if strings.Contains(string(full), originalFraming) {
-		t.Errorf("original m[0] framing leaked into collapsed result: %s", full)
+	if n := strings.Count(string(full), originalFraming); n != 1 {
+		t.Errorf("original m[0] framing appears %d times, want exactly once: %s", n, full)
 	}
 }
 
 // Cache prefix stability: same input must produce byte-identical result[0]
-// across separate calls. The freeze pipeline relies on this for prefix-hash
-// validation and cache_control breakpoint hits.
-func TestCollapseOldMessages_BlankedFirstMessageIsByteStable(t *testing.T) {
+// across separate calls. The preserved entry is stable by construction.
+func TestCollapseOldMessages_PreservedFirstMessageIsByteStable(t *testing.T) {
 	build := func() []any {
 		out := make([]any, 30)
 		out[0] = map[string]any{"role": "user", "content": "first"}
@@ -88,9 +98,9 @@ func TestCollapseOldMessages_BlankedFirstMessageIsByteStable(t *testing.T) {
 	}
 }
 
-// Idempotence: calling CollapseOldMessages on already-blanked m[0] must be a
-// no-op for the first slot (still "-", role preserved).
-func TestCollapseOldMessages_BlankIsIdempotent(t *testing.T) {
+// Idempotence: an already short first slot ("-") stays as-is; the entry
+// contract never rewrites it further.
+func TestCollapseOldMessages_PreservedSlotIsIdempotent(t *testing.T) {
 	msgs := make([]any, 30)
 	msgs[0] = map[string]any{"role": "user", "content": "-"}
 	for i := 1; i < 30; i++ {
@@ -99,17 +109,18 @@ func TestCollapseOldMessages_BlankIsIdempotent(t *testing.T) {
 
 	result := CollapseOldMessages(msgs, msgs, 10, time.Time{}, time.Time{}, nil, nil)
 	first, _ := result[0].(map[string]any)
-	if first["content"] != "-" {
-		t.Errorf("idempotence broken: got %v", first["content"])
-	}
+	// Slot 0 ist die (ggf. gemergte) Entry-Message: Rolle user, kein Blank-
+	// Rewrite durch den Collapse selbst (der "-" Text ist der Originalinhalt).
 	if first["role"] != "user" {
 		t.Errorf("role mutated on idempotent call: %v", first["role"])
+	}
+	if txt := archiv137214MessageText(result[0]); !strings.HasPrefix(txt, "-") {
+		t.Errorf("idempotence broken: got %q", txt[:min(40, len(txt))])
 	}
 }
 
 // On the early-return path (cutoffIdx out of range) the function returns its
-// input unchanged. m[0] must stay verbatim then — no collapse happened, so
-// nothing is blanked.
+// input unchanged.
 func TestCollapseOldMessages_NoBlankOnEarlyReturn(t *testing.T) {
 	msgs := make([]any, 5)
 	msgs[0] = map[string]any{"role": "user", "content": "real opening, keep it"}
@@ -117,17 +128,15 @@ func TestCollapseOldMessages_NoBlankOnEarlyReturn(t *testing.T) {
 		msgs[i] = map[string]any{"role": "user", "content": "msg"}
 	}
 
-	// cutoffIdx == 0 is below minCollapseMessages → early return
 	result := CollapseOldMessages(msgs, msgs, 0, time.Time{}, time.Time{}, nil, nil)
 	first, _ := result[0].(map[string]any)
 	if first["content"] != "real opening, keep it" {
-		t.Errorf("blank applied on early-return (cutoff=0): got %v", first["content"])
+		t.Errorf("entry rewritten on early-return (cutoff=0): got %v", first["content"])
 	}
 
-	// cutoffIdx >= len(modified) → early return
 	result2 := CollapseOldMessages(msgs, msgs, len(msgs), time.Time{}, time.Time{}, nil, nil)
 	first2, _ := result2[0].(map[string]any)
 	if first2["content"] != "real opening, keep it" {
-		t.Errorf("blank applied on early-return (cutoff=len): got %v", first2["content"])
+		t.Errorf("entry rewritten on early-return (cutoff=len): got %v", first2["content"])
 	}
 }

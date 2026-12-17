@@ -48,6 +48,11 @@ func (s *Server) handleAssemble(w http.ResponseWriter, r *http.Request) {
 	if tokenBudget <= 0 {
 		tokenBudget = 180_000
 	}
+	// Client-controlled budget: clamp to a sane ceiling so overflow
+	// arithmetic downstream can never wrap into negative caps.
+	if tokenBudget > 10_000_000 {
+		tokenBudget = 10_000_000
+	}
 
 	// Simple token estimator (heuristic, no tokenizer available here)
 	estimateFn := func(text string) int {
@@ -102,18 +107,31 @@ func (s *Server) handleAssemble(w http.ResponseWriter, r *http.Request) {
 	compressResult := proxy.CompressContext(messages, keepRecent, req.SessionID, estimateFn)
 	messages = compressResult.Messages
 
-	// Step 5: Budget-based cutoff
-	cutoff := proxy.CalcCollapseCutoff(messages, keepRecent, tokenBudget, estimateFn)
+	// Step 5: Budget-based cutoff. The briefing is known at this point and
+	// rides slot 0 through the collapse, so reserve its size up front:
+	// the final estimate then stays inside tokenBudget instead of
+	// overshooting by the briefing that was invisible to the walk.
+	briefingReserve := 0
+	if briefingText != "" {
+		briefingReserve = estimateFn(briefingBlock(briefingText))
+	}
+	effectiveBudget := tokenBudget - briefingReserve
+	if effectiveBudget < 1 {
+		effectiveBudget = 1
+	}
+	cutoff := proxy.CalcCollapseCutoff(messages, keepRecent, effectiveBudget, estimateFn)
 
-	// Step 6: Collapse if cutoff > 0
+	// Step 6: Collapse if cutoff > 0 (budgeted: protected entry + capped
+	// archive; the remerged briefing below is priced by the final estimate).
 	if cutoff > 0 {
 		startTime := time.Time{} // no session start time in stateless handler
 		endTime := time.Time{}
-		messages = proxy.CollapseOldMessages(messages, originalMessages, cutoff, startTime, endTime, nil, nil, req.SessionID)
-		// The collapse blanks messages[0], and that is where the briefing rides
-		// (it must: a message of its own in front would shift the first user turn
-		// the collapse protects). Re-merge it into the now blanked slot, otherwise
-		// every request above the budget arrives without its memory context.
+		messages = proxy.CollapseOldMessagesBudgeted(messages, originalMessages, cutoff, startTime, endTime, nil, nil, estimateFn, effectiveBudget, req.SessionID)
+		// The protected entry now occupies slot 0..entryEnd-1 verbatim; the
+		// briefing merges into slot 0 without deleting the original order
+		// (mergeBriefingAt strips only an existing briefing block). Address
+		// messages[0], never "first user": after collapse the archive is a
+		// user message too, and merging there would duplicate the briefing.
 		if briefingText != "" {
 			messages = remergeBriefingAfterCollapse(messages, briefingText)
 		}
@@ -430,18 +448,35 @@ func remergeBriefingAfterCollapse(messages []any, briefingText string) []any {
 	if len(messages) == 0 {
 		return messages
 	}
+	// Only an exact copy of THIS briefing suppresses the remerge: a forged
+	// briefing-shaped block anywhere (entry preserved verbatim now, or the
+	// kept tail) must not switch the real memory context off. Compare
+	// against the real briefing block bytes, not any marker pair.
 	for _, raw := range messages {
-		msg, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if carriesBriefing(msg["content"]) {
-			// The briefing rode in a message the collapse kept: nothing to do, a
-			// second copy would only spend tokens.
+		if msg, ok := raw.(map[string]any); ok && carriesExactBriefing(msg["content"], briefingText) {
 			return messages
 		}
 	}
 	return mergeBriefingAt(messages, briefingText, 0)
+}
+
+// carriesExactBriefing reports whether content carries THIS briefing (byte
+// comparison against the freshly generated block), not any lookalike.
+func carriesExactBriefing(content any, briefingText string) bool {
+	want := briefingBlock(briefingText)
+	switch c := content.(type) {
+	case string:
+		return strings.HasPrefix(c, want)
+	case []any:
+		for _, raw := range c {
+			if b, ok := raw.(map[string]any); ok {
+				if text, _ := b["text"].(string); text == want {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // mergeBriefingAt prefixes the briefing to message idx, replacing a briefing that

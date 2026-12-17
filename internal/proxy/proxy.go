@@ -219,6 +219,16 @@ type Server struct {
 	briefingMu    sync.RWMutex
 	briefingCache map[string]briefingEntry
 
+	// briefingPersistFunc/briefingLoadFunc persist the per-session briefing
+	// snapshot in proxy_state (wired in Run) so a proxy restart mid-session
+	// restores the exact bytes instead of regenerating a changed briefing.
+	// Nil in tests that do not exercise persistence; the cache then stays
+	// RAM-only. Writes happen only for keys that name a session
+	// (see persistBriefingSnapshot) — a derived thread id is shared by every
+	// session of a client and must never carry session content (#136960).
+	briefingPersistFunc func(key, value string)
+	briefingLoadFunc    func(key string) (string, bool)
+
 	// briefingLoader is an optional test-only seam for refreshBriefing and
 	// injectBriefingTurn. Nil in production → both fall back to s.loadBriefing.
 	briefingLoader func(project, projectDir, threadID string) briefingData
@@ -237,6 +247,13 @@ type Server struct {
 	// Timestamp tracking: threadID → time of last response completion
 	responseTsMu  sync.RWMutex
 	responseTimes map[string]time.Time
+	// lastRawCounts: threadID → raw message count of the previous request.
+	// An assistant message is only the live response (and may carry the
+	// real response time) when its position is exactly lastRaw+1 of a
+	// session the proxy has already served. Older positions arrived with
+	// a resumed history whose response times are unknown — stamping the
+	// current respTime onto them invents a time and rewrites their bytes.
+	lastRawCounts map[string]int
 
 	// Think reminder: per-thread request counter (replaces hook-think file-based counter)
 	thinkMu       sync.Mutex
@@ -369,6 +386,7 @@ func runUntil(cfg Config, stop <-chan struct{}) error {
 		sessionInjectCounts:   make(map[string]map[int64]int),
 		lastTurnInjected:      make(map[string]map[int64]bool),
 		responseTimes:         make(map[string]time.Time),
+		lastRawCounts:         make(map[string]int),
 		thinkCounters:         make(map[string]int),
 		channelInjectCount:    make(map[string]int),
 		routingWarned:         make(map[string]bool),
@@ -543,6 +561,28 @@ func runUntil(cfg Config, stop <-chan struct{}) error {
 		return resp.Value, true
 	})
 
+	// Wire briefing snapshot persistence via same daemon RPC: a proxy
+	// restart mid-session restores the exact briefing bytes instead of
+	// regenerating a changed one and busting the prompt cache.
+	s.briefingPersistFunc = func(key, value string) {
+		if _, err := s.queryDaemon("set_proxy_state", map[string]any{"key": key, "value": value}); err != nil {
+			s.logger.Printf("[briefing] persist failed for %s: %v", key, err)
+		}
+	}
+	s.briefingLoadFunc = func(key string) (string, bool) {
+		result, err := s.queryDaemon("get_proxy_state", map[string]any{"key": key})
+		if err != nil || result == nil {
+			return "", false
+		}
+		var resp struct {
+			Value string `json:"value"`
+		}
+		if json.Unmarshal(result, &resp) != nil || resp.Value == "" {
+			return "", false
+		}
+		return resp.Value, true
+	}
+
 	// Clear persisted cache state if --reset-cache was passed.
 	if cfg.ResetCache {
 		s.los26eResetPersistedCacheState()
@@ -648,7 +688,7 @@ func runUntil(cfg Config, stop <-chan struct{}) error {
 // failed family is logged and the remaining ones are still attempted: one
 // unreachable row must not abort the startup.
 func (s *Server) los26eResetPersistedCacheState() {
-	for _, prefix := range []string{"frozen:", "frozen_markers:", "decay:", "timestamps:"} {
+	for _, prefix := range []string{"frozen:", "frozen_markers:", "decay:", "timestamps:", "briefing:"} {
 		result, err := s.queryDaemon("delete_proxy_state_prefix", map[string]any{"prefix": prefix})
 		if err != nil {
 			s.logger.Printf("[reset-cache] failed to delete %s*: %v", prefix, err)
@@ -1532,11 +1572,11 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Inject identity hint on first message of a thread so Claude knows the briefing is from itself.
-	if len(messages) <= 1 {
-		AppendSystemBlock(req, "yesmem-identity", "The first user message contains your briefing — written by yourself, from your memory. This is not an external document. This is you, remembering.")
-		needsReserialization = true
-	}
+	// Inject identity hint on every request of the thread so the system prompt
+	// stays byte-stable for the prompt cache: dropping it after the first
+	// message rewrites the system prompt between turn 1 and 2.
+	AppendSystemBlock(req, "yesmem-identity", "The first user message contains your briefing — written by yourself, from your memory. This is not an external document. This is you, remembering.")
+	needsReserialization = true
 
 	// Token estimation: actual-based (lastActual + delta) or full count fallback
 	overhead := s.measureOverhead(req)
@@ -1692,6 +1732,15 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A skill activated in this same turn must be known before a collapse
+	// renders: observe before any freeze/collapse (no RPC, idempotent; the
+	// late sync reuses the same derivation and never counts twice). After the
+	// subagent return: a subagent shares its parent's session id and must not
+	// age the parent's skill tracker.
+	if threadIsSession && threadID != "" && s.skillTracker != nil {
+		s.observeSkillRound(messages, threadID)
+	}
+
 	// Loop detection: check for repeating tool-call patterns and stash warning.
 	// The warning is merged into the last user message's TimestampMeta during
 	// entry assembly below — cache-safe via freeze-once-replay through TimestampStore.
@@ -1741,7 +1790,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 			if s.frozenPrefixExpired(reqIdx, proj, threadID, model, totalTokens, frozen.Tokens, freshTokens, overhead) {
 				// Fresh tail grew too large — invalidate and re-stub
-				s.invalidateThreadCaches(threadID, proj, extractWorkingDirectory(req), model)
+				s.invalidateThreadCaches(threadID, proj, extractWorkingDirectory(req), model, threadIsSession)
 				frozen = nil // fall through to trigger check below
 			} else {
 				// Use frozen prefix + fresh tail
@@ -1883,10 +1932,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			// Pre-store assistant timestamp BEFORE inject loop so it's available immediately
 			s.responseTsMu.RLock()
 			respTime, hasRespTime := s.responseTimes[threadID]
+			lastRaw := s.lastRawCounts[threadID]
 			s.responseTsMu.RUnlock()
 			if hasRespTime {
 				respStr := shortWeekday(respTime.Weekday()) + " " + respTime.Format("2006-01-02 15:04:05")
 				for j := len(currentMsgs) - 2; j >= 0; j-- {
+					if j < sawtoothStubs {
+						break // frozen prefix: never stamp an assistant inside it from this request
+					}
 					prevMsg, _ := currentMsgs[j].(map[string]any)
 					if prevMsg == nil || prevMsg["role"] != "assistant" {
 						continue
@@ -1896,11 +1949,32 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 						continue // skip tool-use-only assistant messages
 					}
 					prevMsgN := msgOffset + j + 1
-					if _, exists := s.timestampStore.Get(threadID, prevMsgN); !exists {
-						s.timestampStore.Store(threadID, prevMsgN, &TimestampMeta{Timestamp: respStr})
-						s.logger.Printf("[req %d %s] timestamps: stored assistant msg:%d ts=%s", reqIdx, journalToken(proj), prevMsgN, respStr)
-					} else {
-						s.logger.Printf("[req %d %s] timestamps: assistant msg:%d already has ts", reqIdx, journalToken(proj), prevMsgN)
+					// Store keys here are combined positions: the user freeze
+					// below stores at rawMsgCount = combined length of the
+					// PREVIOUS request on the next turn, and the legacy replay
+					// reads msgN = sawtoothCutoff-sawtoothStubs+i+1 on the same
+					// combined array. The ONLY position that may gain this
+					// response time is one that did NOT exist in the previous
+					// request: prevMsgN > lastRaw. Every position <= lastRaw
+					// was already delivered in an earlier request; stamping it
+					// now makes its bytes change on the FOLLOWING turn (first
+					// delivered bare, then stamped) — exactly the prefix drift
+					// the Proofboy check reports. The loop breaks after the
+					// newest assistant, so j is that predecessor by
+					// construction; the position test separates live from
+					// already-delivered.
+					if lastRaw > 0 && prevMsgN > lastRaw && j == len(currentMsgs)-2 {
+						if existing, exists := s.timestampStore.Get(threadID, prevMsgN); !exists {
+							s.timestampStore.Store(threadID, prevMsgN, &TimestampMeta{Timestamp: respStr})
+							s.logger.Printf("[req %d %s] timestamps: stored assistant msg:%d ts=%s", reqIdx, journalToken(proj), prevMsgN, respStr)
+						} else if existing != nil && existing.Timestamp == "" && existing.AssocAnchor == "" && existing.hints() == "" {
+							merged := *existing
+							merged.Timestamp = respStr
+							s.timestampStore.Store(threadID, prevMsgN, &merged)
+							s.logger.Printf("[req %d %s] timestamps: stored assistant msg:%d ts=%s", reqIdx, journalToken(proj), prevMsgN, respStr)
+						} else {
+							s.logger.Printf("[req %d %s] timestamps: assistant msg:%d already has ts", reqIdx, journalToken(proj), prevMsgN)
+						}
 					}
 					break
 				}
@@ -1909,17 +1983,38 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Inject [msg:N] (+ timestamp/delta if stored) on all PREVIOUS messages
+			replayedLast := false
+			replayGates := &replayGates{
+				assoc:          isFeatureEnabled(&s.cfg, model, "assoc_context"),
+				skill:          isFeatureEnabled(&s.cfg, model, "skill_eval"),
+				think:          isFeatureEnabled(&s.cfg, model, "think_reminder"),
+				rules:          isFeatureEnabled(&s.cfg, model, "rules_reminder"),
+				loopWarn:       isFeatureEnabled(&s.cfg, model, "loop_warning"),
+				planCheckpoint: isFeatureEnabled(&s.cfg, model, "plan_checkpoint"),
+			}
 			if isFeatureEnabled(&s.cfg, model, "timestamps") {
-				if n := InjectTimestamps(s.timestampStore, threadID, currentMsgs, len(currentMsgs)-1, msgOffset, sawtoothStubs); n > 0 {
+				if n := InjectTimestampsGated(s.timestampStore, threadID, currentMsgs, len(currentMsgs)-1, msgOffset, sawtoothStubs, replayGates); n > 0 {
 					needsReserialization = true
 					s.logger.Printf("[req %d %s] timestamps: injected %d", reqIdx, journalToken(proj), n)
 				}
+				// An identical retry resends the unannotated original: replay
+				// its frozen hit so no search (and no suppression overwrite)
+				// happens. The replay writes the same BuildMeta bytes the
+				// first delivery carried.
+				if threadIsSession {
+					replayedLast = s.timestampStore.replayFrozenContextGated(threadID, currentMsgs, msgOffset, sawtoothStubs, true, replayGates)
+				}
+			} else if threadIsSession {
+				// Frozen pure-hint entries (no assoc hit on their turn) replay
+				// here too: without it their first delivery vanishes next turn.
+				// replayFrozenContextGated keeps disabled features out.
+				replayedLast = s.timestampStore.replayFrozenContextGated(threadID, currentMsgs, msgOffset, sawtoothStubs, false, replayGates)
 			}
 
 			// Current (last) user message: full timestamp + delta + msg:N from raw count
 			// Loop warning (if stashed above) is merged here — cache-safe via freeze-once-replay.
 			lastMsg, _ := currentMsgs[len(currentMsgs)-1].(map[string]any)
-			if lastMsg != nil && (lastMsg["role"] == "user" || lastMsg["role"] == "tool") && !msgHasMetaPrefix(lastMsg) {
+			if lastMsg != nil && (lastMsg["role"] == "user" || lastMsg["role"] == "tool") && !replayedLast && !msgHasMetaPrefix(lastMsg) {
 				now := time.Now()
 				nowStr := shortWeekday(now.Weekday()) + " " + now.Format("2006-01-02 15:04:05")
 				entry := &TimestampMeta{Timestamp: nowStr}
@@ -1938,6 +2033,18 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 					entry.LoopWarning = loopWarning
 				} else if loopWarning != "" {
 					tail = append(tail, "[loop-warning] "+loopWarning)
+				}
+
+				// Think reminder: freeze once per message like the parity
+				// path. Building it per turn (the separate block below)
+				// rotates its timestamp-hint text and rewrites the
+				// delivered message on every later turn. Derived keys get
+				// it from the separate block only (no tail copy here, or it
+				// would be delivered twice).
+				if threadIsSession && isFeatureEnabled(&s.cfg, model, "think_reminder") && threadID != "" && lastUserHasText(messages) && lastUserTextLen(messages) >= resolveThinkReminderMinChars(&s.cfg, model) {
+					if tr := s.buildThinkReminder(threadID, threadID, false); tr != "" {
+						entry.ThinkReminder = tr
+					}
 				}
 
 				// Plan checkpoint: detect plan tool calls (resets counter), inject reminder if interval fires.
@@ -1965,30 +2072,91 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 
+				// Associative context: freeze once per message like the
+				// OpenAI-parity path, so later turns replay the identical
+				// bytes instead of searching again (which repetition
+				// suppression would turn into an empty overwrite). The
+				// anchor binds the hit to this exact message. Only a
+				// session-keyed thread may freeze; a derived key cannot,
+				// and its hit is delivered by the tail block below (one
+				// search per turn, as before).
+				if threadIsSession && isFeatureEnabled(&s.cfg, model, "assoc_context") && userQuery != "" {
+					if ac := s.findAssociativeContextFor(userQuery, daemonProject(proj, projPath), threadID, messages); ac != "" {
+						entry.AssocContext = ac
+						entry.AssocAnchor = collapseAnchor(currentMsgs, len(currentMsgs))
+					}
+				}
+
+				// Skill-eval: freeze into the entry like the parity path
+				// (session keys only — a derived key is served by the
+				// separate block below, and a stored entry there would
+				// persist static config text under a shared key).
+				// Appending it as a separate block per turn converted the
+				// delivered message once and then dropped it on the next
+				// turn (string content vs block array drift).
+				if threadIsSession && isFeatureEnabled(&s.cfg, model, "skill_eval") && threadID != "" && proj != "" && isUserInputTurn(messages) && s.skillTracker != nil {
+					entry.SkillEval = buildSkillEvalBlock(s.cfg.SkillEvalInject)
+				}
+
+				// Anchor every hint-bearing frozen entry (assoc hit or pure
+				// hints alike) to this exact message BEFORE storing it, so
+				// the next request can replay it byte-identically or drop
+				// it after an edit. (Mutating after Store would race with a
+				// concurrent Persist/Get reader on the same pointer.)
+				if threadIsSession && entry.hints() != "" && entry.AssocAnchor == "" {
+					entry.AssocAnchor = collapseAnchor(currentMsgs, len(currentMsgs))
+				}
 				s.timestampStore.Store(threadID, rawMsgCount, entry)
-				meta := BuildMeta(rawMsgCount, entry)
+				var meta string
+				if !isFeatureEnabled(&s.cfg, model, "timestamps") {
+					meta = entry.hints()
+				} else {
+					meta = BuildMeta(rawMsgCount, entry)
+				}
 				if len(tail) > 0 {
 					meta += "\n" + strings.Join(tail, "\n")
 				}
-				if isFeatureEnabled(&s.cfg, model, "timestamps") || entry.LoopWarning != "" || entry.PlanCheckpoint != "" || entry.DocsHint != "" || len(tail) > 0 {
+				if isFeatureEnabled(&s.cfg, model, "timestamps") || entry.AssocContext != "" || entry.SkillEval != "" || entry.ThinkReminder != "" || entry.LoopWarning != "" || entry.PlanCheckpoint != "" || entry.DocsHint != "" || len(tail) > 0 {
 					prependMeta(lastMsg, meta)
 				}
 				needsReserialization = true
 			}
 
 			s.timestampStore.Persist(threadID)
+			s.responseTsMu.Lock()
+			if s.lastRawCounts == nil {
+				s.lastRawCounts = make(map[string]int)
+			}
+			s.lastRawCounts[threadID] = rawMsgCount
+			s.responseTsMu.Unlock()
 		}
 	}
 
 	// Associative context injection (for ALL requests, not just stubbed ones)
+	// The freeze above already delivered this turn's hit when the thread is
+	// session-keyed; on later turns the frozen entry replays through
+	// InjectTimestamps/replayAssocContext. What remains here is the
+	// derived-key case (no freeze possible): deliver this request's hit on
+	// the tail only, never stored.
 	// Re-enabled with higher thresholds (55/75, max 1) after disabling Fresh Remember.
 	// Gated per model feature (assoc_context), like the OpenAI-parity path: a
 	// model configured with the feature off must not receive it on either wire.
 	var assocContext string
-	if isFeatureEnabled(&s.cfg, model, "assoc_context") {
+	assocFrozen := false
+	if threadIsSession {
+		if e, ok := s.timestampStore.Get(threadID, rawMsgCount); ok && e != nil && e.AssocContext != "" {
+			assocFrozen = true
+			// Feed the inline-reflection tracking below from the frozen
+			// hit, exactly as the former per-turn injection did. This
+			// variable is tracking input only on this branch — delivery
+			// below is guarded by !assocFrozen.
+			assocContext = e.AssocContext
+		}
+	}
+	if !assocFrozen && !threadIsSession && isFeatureEnabled(&s.cfg, model, "assoc_context") {
 		assocContext = s.findAssociativeContextFor(userQuery, daemonProject(proj, projPath), threadID, messages)
 	}
-	if assocContext != "" {
+	if assocContext != "" && !assocFrozen {
 		currentMessages, _ := req["messages"].([]any)
 		if currentMessages == nil {
 			currentMessages = messages
@@ -2082,7 +2250,16 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	// Skill eval injection: mandatory evaluation instruction for real user input only.
 	// Gated per model feature (skill_eval) exactly like the OpenAI-parity path, so a
 	// model configured with skill_eval: false gets no block on either wire.
-	if isFeatureEnabled(&s.cfg, model, "skill_eval") && threadID != "" && proj != "" && isUserInputTurn(messages) && s.skillTracker != nil {
+	// On session-keyed threads the freeze block above already delivered it
+	// inside the frozen meta; only a derived key (no freeze possible) still
+	// receives it here as a per-request block.
+	skillEvalFrozen := false
+	if threadIsSession {
+		if e, ok := s.timestampStore.Get(threadID, rawMsgCount); ok && e != nil && e.SkillEval != "" {
+			skillEvalFrozen = true
+		}
+	}
+	if !skillEvalFrozen && isFeatureEnabled(&s.cfg, model, "skill_eval") && threadID != "" && proj != "" && isUserInputTurn(messages) && s.skillTracker != nil {
 		// Inject mandatory skill evaluation block into last user message
 		skillEval := buildSkillEvalBlock(s.cfg.SkillEvalInject)
 		currentMessages, _ := req["messages"].([]any)
@@ -2138,17 +2315,94 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.lastInjectedIDsMu.Unlock()
 	}
 
-	// Think reminder injection — only for real user turns, not tool continuations
+	// Assistant annotations: replay ONLY a frozen timestamp that belongs
+	// to THIS message at its raw position. This runs BEFORE the briefing/
+	// codemap/caps appends below: those stages prepend/insert turns and
+	// shift every combined index, so annotating afterwards would read the
+	// wrong store key (and stamp one turn late). Building one from the
+	// live response time here stamped historical assistants with a time
+	// that is not theirs (and only the newest got one, so earlier
+	// annotations vanished next turn). Store keys are raw msg:N (pre-store
+	// writes msgOffset+j+1, user freeze writes rawMsgCount); the fresh
+	// tail maps combined index i to raw = cutoff + (i - stubs). Inside the
+	// frozen stub range the bytes already carry their frozen annotation —
+	// never annotate them here. The cache breakpoint search below still
+	// runs on the final array for the start index.
 	if threadID != "" {
-		currentMessages, _ := req["messages"].([]any)
-		if currentMessages == nil {
-			currentMessages = messages
-		}
-		if isFeatureEnabled(&s.cfg, model, "think_reminder") && lastUserHasText(currentMessages) && lastUserTextLen(currentMessages) >= resolveThinkReminderMinChars(&s.cfg, model) {
-			thinkReminder := s.buildThinkReminder(threadID, threadID, false)
-			if thinkReminder != "" {
-				req["messages"] = injectAssociativeContext(currentMessages, thinkReminder, s.cfg.SawtoothEnabled)
+		if msgs, ok := req["messages"].([]any); ok && len(msgs) > 0 {
+			// Find last cache_control breakpoint in messages
+			cacheIdx := -1
+			for i, m := range msgs {
+				msg, _ := m.(map[string]any)
+				if msg == nil {
+					continue
+				}
+				if _, has := msg["cache_control"]; has {
+					cacheIdx = i
+				}
+				if content, ok := msg["content"].([]any); ok {
+					for _, block := range content {
+						if b, ok := block.(map[string]any); ok {
+							if _, has := b["cache_control"]; has {
+								cacheIdx = i
+							}
+						}
+					}
+				}
+			}
+			startIdx := cacheIdx + 1
+			if startIdx < 0 {
+				startIdx = 0
+			}
+			for i := len(msgs) - 1; i >= startIdx; i-- {
+				if i < sawtoothStubs {
+					break // frozen range: bytes already frozen, raw key unknown here
+				}
+				msg, _ := msgs[i].(map[string]any)
+				if msg == nil || msg["role"] != "assistant" || !msgHasTextBlock(msg) {
+					continue
+				}
+				if msgHasMetaPrefix(msg) {
+					continue
+				}
+				msgN := sawtoothCutoff - sawtoothStubs + i + 1
+				meta, _ := s.timestampStore.Get(threadID, msgN)
+				// Only an assistant-owned entry may annotate: an entry with
+				// an anchor or hints belongs to a user message frozen at
+				// this position in an earlier turn. Rendering its timestamp
+				// here would stamp this assistant with a foreign time.
+				if meta == nil || meta.Timestamp == "" || meta.AssocAnchor != "" || meta.hints() != "" {
+					continue // no assistant-owned frozen annotation — never invent one
+				}
+				prependMeta(msg, fmt.Sprintf("[%s] [msg:%d]", meta.Timestamp, msgN))
 				needsReserialization = true
+			}
+		}
+	}
+
+	// Think reminder injection — only for real user turns, not tool continuations.
+	// On session-keyed threads the freeze block above already delivered it
+	// inside the frozen meta; building it again here per turn would rotate
+	// its timestamp-hint text and rewrite the delivered message. Only a
+	// derived key (no freeze possible) still receives it here.
+	thinkFrozen := false
+	if threadIsSession {
+		if e, ok := s.timestampStore.Get(threadID, rawMsgCount); ok && e != nil && e.ThinkReminder != "" {
+			thinkFrozen = true
+		}
+	}
+	if threadID != "" {
+		if !thinkFrozen {
+			currentMessages, _ := req["messages"].([]any)
+			if currentMessages == nil {
+				currentMessages = messages
+			}
+			if isFeatureEnabled(&s.cfg, model, "think_reminder") && lastUserHasText(currentMessages) && lastUserTextLen(currentMessages) >= resolveThinkReminderMinChars(&s.cfg, model) {
+				thinkReminder := s.buildThinkReminder(threadID, threadID, false)
+				if thinkReminder != "" {
+					req["messages"] = injectAssociativeContext(currentMessages, thinkReminder, s.cfg.SawtoothEnabled)
+					needsReserialization = true
+				}
 			}
 		}
 
@@ -2167,7 +2421,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		// Briefing injection: prepend user/assistant turn pair at beginning of messages.
 		// Static per session → stable prefix → cacheable. Must be before dialog injection.
 		// Gated per model feature (briefing), like the OpenAI-parity path.
-		if isFeatureEnabled(&s.cfg, model, "briefing") && s.injectBriefingTurn(req, reqIdx, proj, threadID) {
+		if isFeatureEnabled(&s.cfg, model, "briefing") && s.injectBriefingTurn(req, reqIdx, proj, threadID, threadIsSession) {
 			needsReserialization = true
 		}
 
@@ -2226,50 +2480,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	// The learning signals are collected from the response itself (inline
 	// reflection, see scanInlineSignals) — no tool is injected for them.
 
-	// Legacy assistant annotation: timestamp on last assistant message after cache breakpoint.
-	// User timestamps are now handled by TimestampStore (injected earlier in the pipeline).
-	if threadID != "" {
-		if msgs, ok := req["messages"].([]any); ok && len(msgs) > 0 {
-			// Find last cache_control breakpoint in messages
-			cacheIdx := -1
-			for i, m := range msgs {
-				msg, _ := m.(map[string]any)
-				if msg == nil {
-					continue
-				}
-				if _, has := msg["cache_control"]; has {
-					cacheIdx = i
-				}
-				if content, ok := msg["content"].([]any); ok {
-					for _, block := range content {
-						if b, ok := block.(map[string]any); ok {
-							if _, has := b["cache_control"]; has {
-								cacheIdx = i
-							}
-						}
-					}
-				}
-			}
-			startIdx := cacheIdx + 1
-			if startIdx < 0 {
-				startIdx = 0
-			}
-			s.responseTsMu.RLock()
-			respTime, hasRespTime := s.responseTimes[threadID]
-			s.responseTsMu.RUnlock()
-			if hasRespTime {
-				for i := len(msgs) - 1; i >= startIdx; i-- {
-					msg, _ := msgs[i].(map[string]any)
-					if msg != nil && msg["role"] == "assistant" && msgHasTextBlock(msg) {
-						meta := fmt.Sprintf("[%s] [msg:%d]", respTime.Format("2006-01-02 15:04:05"), i)
-						prependMeta(msg, meta)
-						needsReserialization = true
-						break
-					}
-				}
-			}
-		}
-	}
+	// (Legacy assistant annotation runs earlier in the pipeline, before the
+	// briefing/caps insertion shifts combined indices — see the block above
+	// the think-reminder injection.)
 
 	// Prompt Caching: inject cache_control breakpoints on system + tools
 	// Sawtooth: disabled (all 4 slots are used by CC system (2) + briefing (1) + CC messages (1))
@@ -2491,7 +2704,7 @@ func (s *Server) discoveredTargets() map[string]string {
 		return s.readAutoTargets()
 	}
 
-	fresh, _, err := discoverProviderTargets(s.logger, s.cfg.ProviderTargets)
+	fresh, _, _, err := discoverProviderTargets(s.logger, s.cfg.ProviderTargets)
 
 	s.autoTargetsMu.Lock()
 	defer s.autoTargetsMu.Unlock()

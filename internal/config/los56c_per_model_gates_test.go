@@ -15,7 +15,7 @@ import (
 // missing key receives has to come from the block it sits in.
 func TestLos56c_GateMigrationMatchesPerModelBlocks(t *testing.T) {
 	def := Default()
-	for _, block := range []string{"claude", "deepseek", "gpt", "openai", "glm", "los56c-custom"} {
+	for _, block := range []string{"claude", "deepseek", "gpt", "openai", "glm", "gemini", "los56c-custom"} {
 		content := "model_features:\n  " + block + ":\n    skill_eval: true\n"
 		injected, added := injectMissingGates(content, block+":")
 		if added == 0 {

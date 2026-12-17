@@ -124,7 +124,7 @@ func TestInvalidateThreadCaches_InvalidatesBothCapsCacheAndFrozenStubs(t *testin
 		t.Fatal("precondition: frozenStubs must have thread-A entry")
 	}
 
-	s.invalidateThreadCaches("thread-A", "", "", "")
+	s.invalidateThreadCaches("thread-A", "", "", "", false)
 
 	if _, ok := s.capsCache.Get("thread-A"); ok {
 		t.Error("capsCache entry for thread-A must be invalidated")
@@ -144,7 +144,7 @@ func TestInvalidateThreadCaches_OnlyAffectsTargetThread(t *testing.T) {
 	s.frozenStubs.Store("thread-A", []any{}, 0, nil, 0, 0)
 	s.frozenStubs.Store("thread-B", []any{}, 0, nil, 0, 0)
 
-	s.invalidateThreadCaches("thread-A", "", "", "")
+	s.invalidateThreadCaches("thread-A", "", "", "", false)
 
 	if _, ok := s.capsCache.Get("thread-B"); !ok {
 		t.Error("thread-B capsCache must survive invalidation of thread-A")
@@ -170,7 +170,7 @@ func TestInvalidateThreadCaches_RefreshesBriefingWhenProjectSet(t *testing.T) {
 		return briefingData{Text: "NEW-text", CodeMap: "NEW-cm"}
 	}
 
-	s.invalidateThreadCaches("t-1", "yesmem", "/home/user/memory/yesmem", "claude-opus-4-6")
+	s.invalidateThreadCaches("t-1", "yesmem", "/home/user/memory/yesmem", "claude-opus-4-6", false)
 
 	if calls != 1 {
 		t.Errorf("expected briefingLoader called once, got %d", calls)
@@ -196,7 +196,7 @@ func TestInvalidateThreadCaches_SkipsBriefingWhenProjectEmpty(t *testing.T) {
 		return briefingData{}
 	}
 
-	s.invalidateThreadCaches("t-2", "", "", "")
+	s.invalidateThreadCaches("t-2", "", "", "", false)
 
 	if calls != 0 {
 		t.Errorf("empty project must not trigger briefing loader, got %d calls", calls)
@@ -215,7 +215,7 @@ func TestInvalidateThreadCaches_PreservesBriefingOnEmptyLoaderResult(t *testing.
 		return briefingData{}
 	}
 
-	s.invalidateThreadCaches("t-3", "yesmem", "/home/user/memory/yesmem", "claude-opus-4-6")
+	s.invalidateThreadCaches("t-3", "yesmem", "/home/user/memory/yesmem", "claude-opus-4-6", false)
 
 	text, cm, ok := s.getCachedBriefing("t-3", "yesmem")
 	if !ok || text != "OLD-text" || cm != "OLD-cm" {
@@ -239,7 +239,7 @@ func TestLos33InvalidateThreadCachesSkipsBriefingWhenGateOff(t *testing.T) {
 		return briefingData{Text: "NEW-text"}
 	}
 
-	s.invalidateThreadCaches("t-4", "yesmem", "/home/user/memory/yesmem", "claude-opus-4-6")
+	s.invalidateThreadCaches("t-4", "yesmem", "/home/user/memory/yesmem", "claude-opus-4-6", false)
 
 	if calls != 0 {
 		t.Errorf("briefing gate off must skip generation, got %d loader calls", calls)

@@ -45,7 +45,7 @@ func TestLos26e_ResetCacheClearsPersistedCacheFamilies(t *testing.T) {
 
 	s.los26eResetPersistedCacheState()
 
-	want := []string{"frozen:", "frozen_markers:", "decay:", "timestamps:"}
+	want := []string{"frozen:", "frozen_markers:", "decay:", "timestamps:", "briefing:"}
 	got := rec.seen()
 	if len(got) != len(want) {
 		t.Fatalf("reset sent %d prefix deletions %v, want %d %v", len(got), got, len(want), want)
@@ -105,7 +105,7 @@ func TestLos26e_ResetCacheContinuesAfterFailedFamily(t *testing.T) {
 	mu.Lock()
 	got := append([]string(nil), seen...)
 	mu.Unlock()
-	want := []string{"frozen:", "frozen_markers:", "decay:", "timestamps:"}
+	want := []string{"frozen:", "frozen_markers:", "decay:", "timestamps:", "briefing:"}
 	if len(got) != len(want) {
 		t.Fatalf("reset requested %v, want all of %v", got, want)
 	}

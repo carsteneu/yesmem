@@ -21,7 +21,20 @@ func TestIsGeminiInteractionsPath(t *testing.T) {
 		{"POST", "/v1beta/interactions", true},
 		{"POST", "/v1beta/interactions/", true},
 		{"POST", "/v1/interactions", true},
+		// google-ai-plan OAuth rewrites the URI to a custom method on the
+		// Interactions resource; the handler must still claim the request.
+		{"POST", "/v1beta/interactions:createPerUserQuota", true},
+		{"POST", "/v1/interactions:createPerUserQuota", true},
+		{"POST", "/v1beta/interactions:", false},
+		{"POST", "/v1beta/interactions:createPerUserQuota/extra", false},
+		// Anchored: a lookalike resource deeper in the tree, or a doubled
+		// colon, is not the Interactions endpoint.
+		{"POST", "/v1beta/foo/interactions", false},
+		{"POST", "/v1beta/interactions:a:b", false},
+		{"POST", "/interactions", false},
+		{"POST", "/v1beta/interactions:9abc", false},
 		{"GET", "/v1beta/interactions", false},
+		{"GET", "/v1beta/interactions:createPerUserQuota", false},
 		{"POST", "/v1beta/models/gemini-3.8-flash:generateContent", false},
 		{"POST", "/v1beta/models/gemini-3.8-flash:streamGenerateContent", false},
 		{"POST", "/v1/chat/completions", false},
@@ -263,6 +276,107 @@ func TestGeminiHandler_UnparsableBodyForwardsUnchanged(t *testing.T) {
 	}
 	if strings.Contains(raw, "BRIEFING-TEXT") {
 		t.Error("fallback must not inject")
+	}
+}
+
+// TestGeminiHandler_GoogleAIPlanCustomMethod is the google-ai-plan wire shape:
+// OpenCode's http.request hook rewrites the path to
+// /v1beta/interactions:createPerUserQuota and swaps x-goog-api-key for an
+// Authorization Bearer OAuth header. The request must run the full pipeline
+// (custom system prompt + briefing) and reach the upstream with the exact
+// custom-method URI and the Bearer header intact.
+func TestGeminiHandler_GoogleAIPlanCustomMethod(t *testing.T) {
+	var mu sync.Mutex
+	var forwarded map[string]any
+	var gotURI, gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		forwarded = body
+		gotURI = r.URL.RequestURI()
+		gotAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"v1_test","object":"interaction","status":"completed","model":"gemini-4-carbon",` +
+			`"steps":[{"type":"model_output","content":[{"type":"text","text":"ok from upstream"}]}],` +
+			`"usage":{"total_input_tokens":11,"total_output_tokens":2,"total_cached_tokens":0}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	s := geminiTestServer(t, upstream.URL)
+
+	body := strings.Replace(geminiInteractionsBody(false), "gemini-3.8-flash", "gemini-4-carbon", 1)
+	req := httptest.NewRequest("POST", "/v1beta/interactions:createPerUserQuota", strings.NewReader(body))
+	req.Header.Set("x-opencode-session", "ses_test_aiplan")
+	req.Header.Set("Authorization", "Bearer oauth-token-123")
+	w := httptest.NewRecorder()
+
+	s.handleRequest(w, req)
+
+	if w.Result().StatusCode != 200 {
+		t.Fatalf("status = %d, body = %s", w.Result().StatusCode, w.Body.String())
+	}
+
+	mu.Lock()
+	fwd, uri, auth := forwarded, gotURI, gotAuth
+	mu.Unlock()
+	if fwd == nil {
+		t.Fatal("upstream received no request")
+	}
+	if uri != "/v1beta/interactions:createPerUserQuota" {
+		t.Errorf("upstream URI = %q, want the exact custom-method path", uri)
+	}
+	if auth != "Bearer oauth-token-123" {
+		t.Errorf("upstream Authorization = %q, want the OAuth Bearer header forwarded", auth)
+	}
+	sys, _ := fwd["system_instruction"].(string)
+	if !strings.Contains(sys, "IDENTITY-MARKER") {
+		t.Errorf("system_instruction misses the custom system prompt: %q", truncateForLog(sys))
+	}
+	if !strings.Contains(sys, "BRIEFING-TEXT") {
+		t.Errorf("system_instruction misses the briefing: %q", truncateForLog(sys))
+	}
+}
+
+// TestGeminiHandler_GatewayPrefixKeepsVersion pins the composed forwarding
+// URI for a path-carrying gateway target without a version segment: the
+// target is normalized to <prefix>/v1beta and forwardWithRoute's prefix
+// trim then yields <prefix>/v1beta/interactions:createPerUserQuota.
+func TestGeminiHandler_GatewayPrefixKeepsVersion(t *testing.T) {
+	var mu sync.Mutex
+	var gotURI string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotURI = r.URL.RequestURI()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"v1_test","object":"interaction","status":"completed","model":"gemini-4-carbon",` +
+			`"steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}],` +
+			`"usage":{"total_input_tokens":11,"total_output_tokens":2,"total_cached_tokens":0}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	s := geminiTestServer(t, upstream.URL+"/internal")
+
+	body := strings.Replace(geminiInteractionsBody(false), "gemini-3.8-flash", "gemini-4-carbon", 1)
+	req := httptest.NewRequest("POST", "/v1beta/interactions:createPerUserQuota", strings.NewReader(body))
+	req.Header.Set("x-opencode-session", "ses_test_gw_prefix")
+	req.Header.Set("Authorization", "Bearer oauth-token-123")
+	w := httptest.NewRecorder()
+
+	s.handleRequest(w, req)
+
+	if w.Result().StatusCode != 200 {
+		t.Fatalf("status = %d, body = %s", w.Result().StatusCode, w.Body.String())
+	}
+	mu.Lock()
+	uri := gotURI
+	mu.Unlock()
+	if uri != "/internal/v1beta/interactions:createPerUserQuota" {
+		t.Errorf("upstream URI = %q, want /internal/v1beta/interactions:createPerUserQuota", uri)
 	}
 }
 

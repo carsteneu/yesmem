@@ -18,13 +18,48 @@ import (
 )
 
 // isGeminiInteractionsPath matches the Interactions endpoint of every API
-// version. Gemini's legacy :generateContent paths do not match: they stay on the
-// passthrough because the adapter models the Interactions API only.
+// version, including a custom method appended to the resource
+// (:createPerUserQuota, which opencode's google-ai-plan OAuth provider
+// rewrites the request URI to). The path is anchored to
+// /v<version>/interactions so a lookalike resource deeper in the tree
+// (/v1beta/foo/interactions) is not claimed. Gemini's legacy
+// :generateContent paths do not match: they stay on the passthrough
+// because the adapter models the Interactions API only.
 func isGeminiInteractionsPath(r *http.Request) bool {
 	if r.Method != "POST" {
 		return false
 	}
-	return strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/interactions")
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	base, method, hasMethod := strings.Cut(path, ":")
+	if hasMethod && !isInteractionsMethod(method) {
+		return false
+	}
+	seg := strings.Split(base, "/")
+	return len(seg) == 3 && seg[0] == "" && isVersionSegment(seg[1]) && seg[2] == "interactions"
+}
+
+// isInteractionsMethod reports whether s is a legal custom-method token:
+// a letter or underscore followed by letters, digits or underscores.
+func isInteractionsMethod(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isVersionSegment reports whether s is an API version segment (v1, v1beta,
+// v4, ...): a "v" followed by a digit.
+func isVersionSegment(s string) bool {
+	return len(s) >= 2 && s[0] == 'v' && s[1] >= '0' && s[1] <= '9'
 }
 
 // isGeminiLegacyPath matches Gemini's generateContent wire, which the adapter
@@ -46,18 +81,32 @@ func isGeminiLegacyPath(r *http.Request) bool {
 const defaultGeminiTarget = "https://generativelanguage.googleapis.com"
 
 // resolveGeminiTarget returns the upstream for an Interactions request: an
-// explicit provider_targets entry (the exact "google" key first, then a model
-// prefix such as "gemini"), else the Generative Language API. Auto-discovered
-// targets are deliberately not consulted — they are read from the opencode
-// config, which points google at this proxy, and resolving them here would loop.
-// A configured target that names this proxy's own listener is refused for the
-// same reason.
-func (s *Server) resolveGeminiTarget(model string) string {
+// explicit provider_targets entry chosen by the caller's credential scheme
+// (an Authorization Bearer header is the google-ai-plan OAuth wire,
+// x-goog-api-key is the google wire; the other exact key is the fallback,
+// then a model prefix such as "gemini"), else the Generative Language API.
+// The scheme decides because the same model names exist under both
+// providers — a model match cannot tell an OAuth caller from an API-key
+// caller. Auto-discovered targets are deliberately not consulted — they are
+// read from the opencode config, which points google at this proxy, and
+// resolving them here would loop. A configured target that names this
+// proxy's own listener is refused for the same reason.
+func (s *Server) resolveGeminiTarget(model string, r *http.Request) string {
+	keys := []string{"google", "google-ai-plan"}
+	if isBearerScheme(r) {
+		keys[0], keys[1] = keys[1], keys[0]
+	}
 	target := ""
-	if url, ok := s.cfg.ProviderTargets["google"]; ok && url != "" {
-		target = url
-	} else if url, ok := matchProviderTarget(model, s.cfg.ProviderTargets); ok {
-		target = url
+	for _, key := range keys {
+		if url, ok := s.cfg.ProviderTargets[key]; ok && url != "" {
+			target = url
+			break
+		}
+	}
+	if target == "" {
+		if url, ok := matchProviderTarget(model, s.cfg.ProviderTargets); ok {
+			target = url
+		}
 	}
 	if target == "" {
 		return defaultGeminiTarget
@@ -69,7 +118,46 @@ func (s *Server) resolveGeminiTarget(model string) string {
 			target, defaultGeminiTarget))
 		return defaultGeminiTarget
 	}
-	return target
+	return normalizeGeminiTargetPath(target, r)
+}
+
+// isBearerScheme reports whether the request carries an Authorization
+// header whose scheme token is "bearer" (case-insensitive per RFC 9110,
+// separated from the credentials by any whitespace). It only decides the
+// target key; the header itself is forwarded verbatim.
+func isBearerScheme(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	fields := strings.Fields(r.Header.Get("Authorization"))
+	return len(fields) >= 2 && strings.EqualFold(fields[0], "bearer")
+}
+
+// normalizeGeminiTargetPath appends the request's API version segment to a
+// target mounted under a non-version path prefix (https://gw/api becomes
+// https://gw/api/v1beta for a /v1beta request). forwardWithRoute strips the
+// version from the request URI whenever the target carries a path; for a
+// version-trailing target that is exactly right, but for a bare prefix it
+// would drop the version the gateway expects. Host-only targets and
+// version-trailing targets pass through unchanged.
+func normalizeGeminiTargetPath(target string, r *http.Request) string {
+	if r == nil {
+		return target
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Path == "" {
+		return target
+	}
+	seg := strings.Split(strings.TrimSuffix(u.Path, "/"), "/")
+	if isVersionSegment(seg[len(seg)-1]) {
+		return target
+	}
+	reqSeg := strings.Split(r.URL.Path, "/")
+	if len(reqSeg) < 2 || !isVersionSegment(reqSeg[1]) {
+		return target
+	}
+	u.Path += "/" + reqSeg[1]
+	return u.String()
 }
 
 // targetIsSelf reports a target that resolves to this proxy's own listener, which
@@ -114,7 +202,7 @@ func (s *Server) handleGeminiInteractions(w http.ResponseWriter, r *http.Request
 	}
 
 	model := extractModelFromBody(body)
-	route := forwardRoute{TargetURL: s.resolveGeminiTarget(model), Model: model, SkipFork: true}
+	route := forwardRoute{TargetURL: s.resolveGeminiTarget(model, r), Model: model, SkipFork: true}
 	stream, _ := raw["stream"].(bool)
 	s.logger.Printf("%s %sGemini adapter: model=%s stream=%v%s",
 		fmtReq(reqIdx, s.version), colorBlue, journalToken(model), stream, colorReset)

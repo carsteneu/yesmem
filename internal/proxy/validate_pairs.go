@@ -167,8 +167,23 @@ func synthesizeMissingToolResults(messages []any, logger *log.Logger) ([]any, in
 
 		nextToolResultIDs := make(map[string]bool)
 		var nextMsg map[string]any
-		if i+1 < len(messages) {
-			nextMsg, _ = messages[i+1].(map[string]any)
+		// Responses passthrough markers (reasoning/compaction/…) carry no
+		// role or content and sit between a call and its output on that wire.
+		// They are transparent to pairing: the answering message is the next
+		// role-carrying message, and synthesized results land there — never
+		// as a duplicate beside the real output.
+		nextIdx := i + 1
+		for nextIdx < len(messages) {
+			if nm, ok := messages[nextIdx].(map[string]any); ok {
+				if _, isMarker := nm["_responses_passthrough"]; isMarker {
+					nextIdx++
+					continue
+				}
+			}
+			break
+		}
+		if nextIdx < len(messages) {
+			nextMsg, _ = messages[nextIdx].(map[string]any)
 			if nextMsg != nil && nextMsg["role"] == "user" {
 				if nextContent, ok := nextMsg["content"].([]any); ok {
 					for _, block := range nextContent {
@@ -228,7 +243,7 @@ func synthesizeMissingToolResults(messages []any, logger *log.Logger) ([]any, in
 				newMsg[k] = v
 			}
 			newMsg["content"] = newContent
-			messages[i+1] = newMsg
+			messages[nextIdx] = newMsg
 		} else {
 			result = append(result, map[string]any{
 				"role":    "user",

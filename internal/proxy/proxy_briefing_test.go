@@ -155,7 +155,7 @@ func TestRefreshBriefing_UpdatesOnlyThatThread(t *testing.T) {
 	s.setCachedBriefing("tid-A", "yesmem", "old-A", "old-cm-A")
 	s.setCachedBriefing("tid-B", "yesmem", "old-B", "old-cm-B")
 
-	s.refreshBriefing("tid-A", "yesmem", "/tmp/yesmem")
+	s.refreshBriefing("tid-A", "yesmem", "/tmp/yesmem", true)
 
 	textA, cmA, _ := s.getCachedBriefing("tid-A", "yesmem")
 	if textA != "fresh-yesmem" || cmA != "fresh-cm-yesmem" {
@@ -248,10 +248,10 @@ func TestInjectBriefingTurn_RetriesAfterFailedLoad(t *testing.T) {
 		},
 	}
 
-	if s.injectBriefingTurn(briefingTestRequest(), 1, "yesmem", "tid-A") {
+	if s.injectBriefingTurn(briefingTestRequest(), 1, "yesmem", "tid-A", true) {
 		t.Fatalf("first request: no injection expected on failed load")
 	}
-	if s.injectBriefingTurn(briefingTestRequest(), 2, "yesmem", "tid-A") {
+	if s.injectBriefingTurn(briefingTestRequest(), 2, "yesmem", "tid-A", true) {
 		t.Fatalf("second request within backoff: no injection expected")
 	}
 	if calls != 1 {
@@ -261,7 +261,7 @@ func TestInjectBriefingTurn_RetriesAfterFailedLoad(t *testing.T) {
 	ageBriefingEntry(s, "tid-A", briefingRetryBackoff+time.Second)
 
 	req := briefingTestRequest()
-	if !s.injectBriefingTurn(req, 3, "yesmem", "tid-A") {
+	if !s.injectBriefingTurn(req, 3, "yesmem", "tid-A", true) {
 		t.Fatalf("after backoff the briefing must be reloaded and injected")
 	}
 	if calls != 2 {
@@ -289,11 +289,11 @@ func TestInjectBriefingTurn_SuccessfulLoadDoesNotExpire(t *testing.T) {
 		},
 	}
 
-	if !s.injectBriefingTurn(briefingTestRequest(), 1, "yesmem", "tid-A") {
+	if !s.injectBriefingTurn(briefingTestRequest(), 1, "yesmem", "tid-A", true) {
 		t.Fatalf("first request: injection expected")
 	}
 	ageBriefingEntry(s, "tid-A", briefingRetryBackoff+time.Hour)
-	if !s.injectBriefingTurn(briefingTestRequest(), 2, "yesmem", "tid-A") {
+	if !s.injectBriefingTurn(briefingTestRequest(), 2, "yesmem", "tid-A", true) {
 		t.Fatalf("second request: injection from cache expected")
 	}
 	if calls != 1 {
@@ -315,9 +315,9 @@ func TestInjectBriefingTurn_CodeMapOnlyEntryDoesNotExpire(t *testing.T) {
 		},
 	}
 
-	s.injectBriefingTurn(briefingTestRequest(), 1, "yesmem", "tid-A")
+	s.injectBriefingTurn(briefingTestRequest(), 1, "yesmem", "tid-A", true)
 	ageBriefingEntry(s, "tid-A", briefingRetryBackoff+time.Second)
-	s.injectBriefingTurn(briefingTestRequest(), 2, "yesmem", "tid-A")
+	s.injectBriefingTurn(briefingTestRequest(), 2, "yesmem", "tid-A", true)
 
 	if calls != 1 {
 		t.Errorf("code-map-only entry must not be reloaded, got %d loader calls", calls)

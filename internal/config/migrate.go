@@ -96,6 +96,16 @@ const modelFeaturesBlock = `
       think_reminder: true
       think_reminder_min_chars: 0
       timestamps: true
+    gemini:
+      assoc_context: true
+      briefing: true
+      loop_warning: true
+      plan_checkpoint: false
+      rules_reminder: true
+      skill_eval: true
+      think_reminder: false
+      think_reminder_min_chars: 0
+      timestamps: true
     gpt:
       assoc_context: true
       briefing: true
@@ -647,6 +657,7 @@ var gateDefaults = map[string]string{
 var modelGateDefaults = map[string]map[string]string{
 	"claude":   {"timestamps": "false"},
 	"deepseek": {"plan_checkpoint": "false"},
+	"gemini":   {"plan_checkpoint": "false", "think_reminder": "false"},
 	"gpt":      {"plan_checkpoint": "false", "think_reminder": "false", "timestamps": "false"},
 	"openai":   {"plan_checkpoint": "false", "think_reminder": "false", "timestamps": "false"},
 	"glm":      {"plan_checkpoint": "false"},

@@ -177,10 +177,14 @@ func TestBlobStub_KeepsOlderHistoryUntilBudget(t *testing.T) {
 	msgs := buildBlobHistory()
 	out := blobCollapse(t, msgs, "")
 
-	// out = [blanked first message, archive block, kept messages...]
-	kept := len(out) - 2
-	if kept < 90 {
-		t.Fatalf("kept %d of 200 messages; want the budget (~%d tokens) to decide, not the oversized block",
+	// Layout: protected entry (first order) + archive + kept messages.
+	// The cutoff reserves entry-guide + archive-cap (#137214 A4), so the
+	// kept tail is budget-minus-reserve by construction; the pinned
+	// consequence is that history before the oversized block survives
+	// (index-marker-0150 below), not a fixed kept count.
+	kept := len(out) - ProtectedEntryEnd(out) - 1
+	if kept < 80 {
+		t.Fatalf("kept %d of 200 messages; want the budget (~%d tokens minus A4 reserve) to decide, not the oversized block",
 			kept, blobTestBudget)
 	}
 

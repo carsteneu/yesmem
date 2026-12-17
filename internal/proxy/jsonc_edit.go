@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // This file holds the comment- and order-preserving edit path for opencode's
@@ -512,7 +513,7 @@ func optionsState(raw json.RawMessage) (exists, isObject, hasBaseURL bool, parse
 }
 
 // patchOpenCodeBaseURLs sets options.baseURL to the local proxy for each provider
-// in providerIDs that has no baseURL yet. It returns the edited document and the
+// in providerURLs that has no baseURL yet. It returns the edited document and the
 // number of providers actually patched. The document is nil when nothing changed;
 // the caller must then leave the file alone.
 //
@@ -521,7 +522,7 @@ func optionsState(raw json.RawMessage) (exists, isObject, hasBaseURL bool, parse
 // skipped on error. Before anything is written, the result is parsed again and
 // every patched provider must show up with a baseURL; otherwise no document is
 // returned at all.
-func patchOpenCodeBaseURLs(data []byte, providerIDs []string) ([]byte, int, error) {
+func patchOpenCodeBaseURLs(data []byte, providerURLs map[string]string) ([]byte, int, error) {
 	if dup := jsonTopLevelDuplicateKey(data); dup != "" {
 		return nil, 0, fmt.Errorf("config has duplicate top-level key %q; refusing to patch", dup)
 	}
@@ -535,12 +536,18 @@ func patchOpenCodeBaseURLs(data []byte, providerIDs []string) ([]byte, int, erro
 		return nil, 0, nil
 	}
 
-	const proxyBaseURL = "http://localhost:9099/v1"
-	field := `"baseURL": "` + proxyBaseURL + `"`
+	// Deterministic order: the edits are textual and sequential, so the same
+	// input must always produce the same output.
+	providerIDs := make([]string, 0, len(providerURLs))
+	for providerID := range providerURLs {
+		providerIDs = append(providerIDs, providerID)
+	}
+	sort.Strings(providerIDs)
 
 	out := data
 	var patchedIDs []string
 	for _, providerID := range providerIDs {
+		field := `"baseURL": "` + providerURLs[providerID] + `"`
 		raw, exists := top.Provider[providerID]
 		if !exists {
 			continue

@@ -40,7 +40,22 @@ func injectSkillsAfterArchive(messages []any, skills []skillBlock) []any {
 		return messages // no archive block — nothing to inject after
 	}
 
-	// Build skill content block
+	// Insert after archive block: [system, archive, SKILL, ACK, recent...]
+	extra := skillInjectionMessages(skills)
+	insertIdx := archiveIdx + 1
+	result := make([]any, 0, len(messages)+len(extra))
+	result = append(result, messages[:insertIdx]...)
+	result = append(result, extra...)
+	result = append(result, messages[insertIdx:]...)
+	return result
+}
+
+// skillInjectionMessages builds the user/assistant pair injectSkillsAfterArchive
+// adds. The collapse budget reserves its token cost before the cut is chosen.
+func skillInjectionMessages(skills []skillBlock) []any {
+	if len(skills) == 0 {
+		return nil
+	}
 	var sb strings.Builder
 	for i, sk := range skills {
 		if i > 0 {
@@ -48,23 +63,16 @@ func injectSkillsAfterArchive(messages []any, skills []skillBlock) []any {
 		}
 		sb.WriteString(buildSkillInjectionBlock(sk.Name, sk.Content))
 	}
-
-	skillMsg := map[string]any{
-		"role":    "user",
-		"content": sb.String(),
+	return []any{
+		map[string]any{
+			"role":    "user",
+			"content": sb.String(),
+		},
+		map[string]any{
+			"role":    "assistant",
+			"content": "Skills loaded.",
+		},
 	}
-	ackMsg := map[string]any{
-		"role":    "assistant",
-		"content": "Skills loaded.",
-	}
-
-	// Insert after archive block: [system, archive, SKILL, ACK, recent...]
-	insertIdx := archiveIdx + 1
-	result := make([]any, 0, len(messages)+2)
-	result = append(result, messages[:insertIdx]...)
-	result = append(result, skillMsg, ackMsg)
-	result = append(result, messages[insertIdx:]...)
-	return result
 }
 
 // detectExistingSkillBlocks scans messages for [skill:name] markers and returns
@@ -102,19 +110,38 @@ func detectExistingSkillBlocks(messages []any) map[string]bool {
 	return names
 }
 
-// buildSkillBlocksForThread returns skill blocks for all active skills in a thread.
-// Queries the daemon for full content. Used after collapse to re-inject skills.
+// buildSkillBlocksForThread returns skill blocks for the thread's selected
+// skills: deterministic top-3 by explicit activation round (name ascending
+// on ties), windowed to the last 100 rounds, selected BEFORE any daemon
+// RPC. This wrapper keeps the pre-A3 signature and behaviour for existing
+// callers that cannot pass a dedupe set.
 func (s *Server) buildSkillBlocksForThread(project, threadID string) []skillBlock {
 	if s.skillTracker == nil {
 		return nil
 	}
-	active := s.skillTracker.activeSkills(threadID)
-	if len(active) == 0 {
+	return s.buildSkillBlocksForThreadEx(project, threadID, s.skillTracker.skillTurn(threadID), nil)
+}
+
+// buildSkillBlocksForThreadEx is the dedupe-aware variant: names already
+// present in the kept tail (present, from detectExistingSkillBlocks) are
+// excluded from selection and loading, so no skill text is sent twice and
+// no RPC is spent on a block that is already there. Skills whose content
+// the daemon does not return drop out without backfilling a 4th skill —
+// the selection stays the contract, not the load outcome.
+func (s *Server) buildSkillBlocksForThreadEx(project, threadID string, turn int, present map[string]bool) []skillBlock {
+	if s.skillTracker == nil {
+		return nil
+	}
+	selected := s.skillTracker.selectionForThread(threadID, turn)
+	if len(selected) == 0 {
 		return nil
 	}
 
 	var blocks []skillBlock
-	for _, name := range active {
+	for _, name := range selected {
+		if present[name] {
+			continue
+		}
 		result, err := s.queryDaemon("get_skill_content", map[string]any{
 			"name":    name,
 			"project": project,
@@ -131,13 +158,9 @@ func (s *Server) buildSkillBlocksForThread(project, threadID string) []skillBloc
 		blocks = append(blocks, skillBlock{Name: name, Content: resp.Content})
 	}
 
-	// Cap at 3 skills to limit token budget
-	if len(blocks) > 3 {
-		blocks = blocks[:3]
-		if s.logger != nil {
-			s.logger.Printf("%s[skill-collapse] capped to 3 skills (had %d active)%s",
-				colorOrange, len(active), colorReset)
-		}
+	if s.logger != nil && len(selected) > len(blocks) {
+		s.logger.Printf("%s[skill-collapse] selected %d skills, loaded %d (present=%v)%s",
+			colorOrange, len(selected), len(blocks), present != nil, colorReset)
 	}
 
 	return blocks

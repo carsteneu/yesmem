@@ -158,10 +158,32 @@ func TestCollapseWithSkillReinjection(t *testing.T) {
 		t.Errorf("expected %d messages after skill injection, got %d", len(result)+2, len(withSkills))
 	}
 
-	// Verify skill block is at index 2 (after system + archive)
-	skillMsg := withSkills[2].(map[string]any)
-	skillContent, _ := skillMsg["content"].(string)
-	if !strings.Contains(skillContent, "[skill:tdd]") {
-		t.Error("skill block should be at index 2")
+	// Verify skill block sits right after the archive marker (index varies
+	// with the protected entry prefix; do not pin a fixed index).
+	skillIdx := -1
+	for i, m := range withSkills {
+		if mm, ok := m.(map[string]any); ok {
+			if c, _ := mm["content"].(string); strings.Contains(c, "[skill:tdd]") {
+				skillIdx = i
+				break
+			}
+		}
+	}
+	if skillIdx < 0 {
+		t.Fatal("skill block missing after archive")
+	}
+	// Directly behind the archive: walking back from the skill block must
+	// hit the archive (only the entry prefix may precede it).
+	archiveIdx := -1
+	for i := skillIdx - 1; i >= 0; i-- {
+		if mm, ok := withSkills[i].(map[string]any); ok {
+			if c, _ := mm["content"].(string); strings.Contains(c, "[Archiv:") {
+				archiveIdx = i
+				break
+			}
+		}
+	}
+	if archiveIdx != skillIdx-1 {
+		t.Errorf("skill block at %d, archive at %d: want skill directly after archive", skillIdx, archiveIdx)
 	}
 }

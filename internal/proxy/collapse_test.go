@@ -35,9 +35,12 @@ func TestCollapseOldMessages_Basic(t *testing.T) {
 
 	result := CollapseOldMessages(msgs, original, 150, time.Time{}, time.Time{}, nil, nil)
 
-	// Should be: system(1) + archive(1) + msgs[150:](50) = 52
+	// Entry prefix = system + first user turn (index 1) + following opening
+	// messages up to (excluding) the next plain user. Here index 1 is user,
+	// index 2 is assistant, index 3 is user again -> entry = [0..2].
+	// Layout: entry(3) + archive(1) + msgs[150:](50) = 54.
 	if len(result) > 55 {
-		t.Errorf("expected ~52 messages, got %d", len(result))
+		t.Errorf("expected ~54 messages, got %d", len(result))
 	}
 
 	// First should be system
@@ -46,19 +49,29 @@ func TestCollapseOldMessages_Basic(t *testing.T) {
 		t.Error("first message should be system")
 	}
 
-	// Second should be archive block
-	second, _ := result[1].(map[string]any)
-	content, _ := second["content"].(string)
-	if !strings.Contains(content, "[Archiv:") {
-		t.Errorf("second message should be archive, got: %s", truncate(content, 100))
+	// Archive sits right after the protected entry (not a fixed index).
+	archiveIdx := -1
+	var content string
+	for i, m := range result {
+		if mm, ok := m.(map[string]any); ok {
+			if c, _ := mm["content"].(string); strings.Contains(c, "[Archiv:") {
+				archiveIdx = i
+				content = c
+				break
+			}
+		}
 	}
+	if archiveIdx < 0 {
+		t.Fatalf("archive block missing; result[1]=%v", result[1])
+	}
+	second, _ := result[archiveIdx].(map[string]any)
 	if second["role"] != "user" {
 		t.Error("archive block should have role=user")
 	}
 
-	// Archive should mention message count
-	if !strings.Contains(content, "149") {
-		t.Errorf("archive should mention ~149 msgs, got: %s", truncate(content, 200))
+	// Archive should mention message count (entryEnd..cutoff-1 range)
+	if !strings.Contains(content, "147") && !strings.Contains(content, "149") {
+		t.Errorf("archive should mention ~147-149 msgs, got: %s", truncate(content, 200))
 	}
 
 	// Archive should mention get_compacted_stubs
@@ -77,9 +90,14 @@ func TestCollapseOldMessages_SmallCutoff(t *testing.T) {
 
 	result := CollapseOldMessages(msgs, msgs, 10, time.Time{}, time.Time{}, nil, nil)
 
-	// Should collapse: system(1) + archive(1) + msgs[10:](10) = 12
+	// Entry = system(0) + first user(1) mit gemergtem Archiv (F1: kein
+	// separater user-Block) -> entry(2 inkl. Archiv) + msgs[10:](10) = 12.
 	if len(result) != 12 {
-		t.Errorf("expected 12 (collapsed), got %d", len(result))
+		t.Errorf("expected 12 (collapsed, archive merged), got %d", len(result))
+	}
+	// tail beginnt bei Index 2
+	if m, _ := result[2].(map[string]any); m == nil || m["content"] != "msg" {
+		t.Errorf("tail should start at index 2 with msg, got %v", result[2])
 	}
 }
 
@@ -92,8 +110,9 @@ func TestCollapseOldMessages_PreservesRecent(t *testing.T) {
 
 	result := CollapseOldMessages(msgs, msgs, 50, time.Time{}, time.Time{}, nil, nil)
 
-	// Messages 50-99 should be preserved verbatim
-	archiveOffset := 2 // system + archive
+	// Messages 50-99 should be preserved verbatim.
+	// Layout: entry(system+first user mit gemergtem Archiv = 2) -> tail ab 2.
+	archiveOffset := 2 // entry(2, Archiv gemergt) ohne separaten Archiv-Slot
 	for i := 50; i < 100; i++ {
 		resultIdx := archiveOffset + (i - 50)
 		if resultIdx >= len(result) {
@@ -129,8 +148,19 @@ func TestCollapseOldMessages_ExtractsStats(t *testing.T) {
 	}
 
 	result := CollapseOldMessages(msgs, original, 50, time.Time{}, time.Time{}, nil, nil)
-	second, _ := result[1].(map[string]any)
-	content, _ := second["content"].(string)
+	// Archiv per Marker finden (Einstieg steht davor, kein fixer Index).
+	content := ""
+	for _, m := range result {
+		if mm, ok := m.(map[string]any); ok {
+			if c, _ := mm["content"].(string); strings.Contains(c, "[Archiv:") {
+				content = c
+				break
+			}
+		}
+	}
+	if content == "" {
+		t.Fatal("archive block missing")
+	}
 
 	// Should contain tool stats
 	if !strings.Contains(content, "Edit") {

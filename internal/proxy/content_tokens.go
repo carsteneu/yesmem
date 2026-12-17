@@ -62,6 +62,14 @@ func countContentTokens(messages []any, tokenize func(string) int) int {
 		}
 		total += perMessageOverhead
 		total += extractContentTokens(m["content"], tokenize)
+		// Responses passthrough markers carry their payload outside content
+		// (reasoning/compaction state). Counting only the overhead would make
+		// arbitrarily large items invisible to every collapse/stub threshold.
+		if raw, ok := m["_responses_passthrough"]; ok {
+			if data, err := json.Marshal(raw); err == nil {
+				total += tokenize(string(data))
+			}
+		}
 	}
 	return total
 }

@@ -12,7 +12,25 @@ const minCollapseMessages = 1
 // CalcCollapseCutoff finds the cutoff index so that messages[cutoff:] retain
 // at least tokenFloor tokens. Walks backwards from the end, accumulating
 // token estimates. Returns -1 if no collapse is needed.
+//
+// A4 (#137214): the walk reserves the protected entry guide plus the capped
+// archive (min(10% floor, 40000)) before filling the tail, so a direct
+// CalcCollapseCutoff+CollapseOldMessages pair lands inside the budget
+// instead of overshooting by the unbudgeted archive. The full rendered-size
+// adjustment still happens in CollapseOldMessagesBudgeted.
 func CalcCollapseCutoff(messages []any, keepRecent int, tokenFloor int, estimate TokenEstimateFunc) int {
+	reserve := 0
+	if tokenFloor >= 100000 {
+		reserve = protectedEntryGuideTokens(tokenFloor) + archiveTokenCap(tokenFloor)
+	}
+	tailFloor := tokenFloor - reserve
+	if tailFloor < 1 {
+		tailFloor = 1
+	}
+	return calcCollapseCutoffWalk(messages, keepRecent, tailFloor, estimate)
+}
+
+func calcCollapseCutoffWalk(messages []any, keepRecent int, tokenFloor int, estimate TokenEstimateFunc) int {
 	n := len(messages)
 	if n < minCollapseMessages+keepRecent {
 		return -1
@@ -260,55 +278,594 @@ func stubMessageInPlace(messages []any, i int, toolUseInfo map[string]string, es
 	return size, true
 }
 
-// CollapseOldMessages replaces all messages before cutoffIdx with a single
-// archive summary block. messages[0] is kept as the first slot (role
-// preserved) but its content is blanked to "-" — see blankFirstMessage.
-// Original messages are used for stats extraction, modified for size estimation.
-// Returns a new slice: [blanked_first, archive_block, messages[cutoffIdx:]...]
+// ProtectedEntryEnd returns the exclusive end index of the protected entry
+// for the legacy (uncapped-budget) path: the first user message plus its
+// directly following opening messages until (but excluding) the next plain
+// user message. The budgeted path uses protectedEntryEndBudgeted instead,
+// which caps further early messages by the entry guide. A leading system
+// message is part of the entry prefix. Returns 0 when no user message
+// exists.
+func ProtectedEntryEnd(messages []any) int {
+	return protectedEntryEndBudgeted(messages, nil, 0)
+}
+
+// protectedEntryGuideTokens bounds entry tail beyond the first order:
+// at most 10% of the effective budget and at most 30000 estimator tokens
+// (guideline, only when budget is supplied).
+func protectedEntryGuideTokens(budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	g := budget / 10
+	if g > 30000 {
+		return 30000
+	}
+	return g
+}
+
+// protectedEntryEndBudgeted returns the entry end with the guide applied:
+// index 0..firstUser is always kept whole (the original order is never cut,
+// even when oversized — callers diagnose that conflict). Following messages
+// are appended only as whole closed units: a single message, or a complete
+// tool_use/tool_result pair, and only while their cumulative estimator size
+// stays within the guide (when a budget is supplied). A lone 50k-tool-round
+// session therefore collapses right after its first pair instead of keeping
+// the whole history. estimate==nil or budget<=0 keeps the legacy
+// until-next-plain-user behaviour.
+func protectedEntryEndBudgeted(messages []any, estimate TokenEstimateFunc, budget int) int {
+	start := 0
+	for start < len(messages) {
+		m, ok := messages[start].(map[string]any)
+		if !ok {
+			start++
+			continue
+		}
+		if m["role"] == "user" {
+			break
+		}
+		start++
+	}
+	if start >= len(messages) {
+		return 0
+	}
+	firstEnd := start + 1
+	if estimate == nil || budget <= 0 {
+		end := firstEnd
+		for end < len(messages) {
+			m, ok := messages[end].(map[string]any)
+			if !ok {
+				end++
+				continue
+			}
+			if m["role"] == "user" && !hasToolResultContent(m["content"]) {
+				break
+			}
+			end++
+		}
+		return end
+	}
+	measure := func(m any) int {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			return perMessageOverhead
+		}
+		return estimateMessageContentTokens(mm, func(t string) int { return estimate(t) })
+	}
+	guide := protectedEntryGuideTokens(budget)
+	end := firstEnd
+	used := 0
+	for end < len(messages) {
+		m, ok := messages[end].(map[string]any)
+		if !ok {
+			end++
+			continue
+		}
+		// A new plain order ends the entry regardless of remaining guide.
+		if m["role"] == "user" && !hasToolResultContent(m["content"]) {
+			break
+		}
+		// Whole unit: assistant tool_use plus its following tool_result
+		// message(s) must enter together or not at all.
+		unitEnd := end + 1
+		if m["role"] == "assistant" && hasToolUseContent(m["content"]) {
+			for unitEnd < len(messages) {
+				nm, ok := messages[unitEnd].(map[string]any)
+				if !ok {
+					unitEnd++
+					continue
+				}
+				if nm["role"] == "user" && hasToolResultContent(nm["content"]) {
+					unitEnd++
+					continue
+				}
+				break
+			}
+		}
+		unit := 0
+		for i := end; i < unitEnd && i < len(messages); i++ {
+			unit += measure(messages[i])
+		}
+		if used+unit > guide {
+			break
+		}
+		used += unit
+		end = unitEnd
+	}
+	return end
+}
+
+// CollapseOldMessages replaces the middle before cutoffIdx with a single
+// archive summary block while the protected entry (see ProtectedEntryEnd)
+// is kept verbatim. The first user order is never blanked or truncated.
+// Original messages are used for stats extraction, modified for the kept
+// bytes. Returns [entry..., archive_block, messages[cutoffIdx:]...]; when
+// cutoffIdx falls inside the entry there is nothing to collapse and the
+// input is returned unchanged (callers surface this as an oversized-entry
+// diagnosis instead of a silent cut).
 func CollapseOldMessages(modified, original []any, cutoffIdx int, sessionStart, sessionEnd time.Time, learnings []ArchiveLearning, flavors []ArchiveSessionFlavor, threadID ...string) []any {
+	return collapseOldMessagesBudgeted(modified, original, cutoffIdx, sessionStart, sessionEnd, learnings, flavors, nil, 0, threadID...)
+}
+
+// CollapseOldMessagesBudgeted is CollapseOldMessages with an explicit
+// estimator-space budget: the visible archive (header, markers, stats and
+// prose included) never exceeds min(10% of budget, 40000) estimator tokens.
+// The budget is the caller's contentBudget (already factor-corrected), so
+// the 10% share is measured in the same unit the cutoff walk used. When
+// estimate is nil or budget <= 0 the legacy uncapped render applies.
+func CollapseOldMessagesBudgeted(modified, original []any, cutoffIdx int, sessionStart, sessionEnd time.Time, learnings []ArchiveLearning, flavors []ArchiveSessionFlavor, estimate TokenEstimateFunc, budget int, threadID ...string) []any {
+	return collapseOldMessagesBudgeted(modified, original, cutoffIdx, sessionStart, sessionEnd, learnings, flavors, estimate, budget, threadID...)
+}
+
+func collapseOldMessagesBudgeted(modified, original []any, cutoffIdx int, sessionStart, sessionEnd time.Time, learnings []ArchiveLearning, flavors []ArchiveSessionFlavor, estimate TokenEstimateFunc, budget int, threadID ...string) []any {
 	if cutoffIdx < minCollapseMessages || cutoffIdx >= len(modified) {
 		return modified
 	}
+	entryEnd := protectedEntryEndBudgeted(modified, estimate, budget)
+	if entryEnd == 0 {
+		entryEnd = 1
+	}
+	if cutoffIdx <= entryEnd {
+		// Cutoff inside the protected entry: collapsing the middle would
+		// destroy the original order. Keep everything and let the caller
+		// diagnose; never blank or cut the entry to fit.
+		return modified
+	}
 
-	// Extract stats from original messages (1 to cutoffIdx-1)
-	stats := extractStatsFromMessages(original, 1, cutoffIdx-1)
-	stats.SessionStart = sessionStart
-	stats.SessionEnd = sessionEnd
-	stats.Learnings = learnings
-	stats.Flavors = flavors
-
-	// Extract event timeline from messages (fallback when no flavors available)
-	stats.Digests = extractTimeline(original, 1, cutoffIdx-1)
-
-	// Extract git commits with hashes from messages
-	stats.Commits = extractGitCommits(original, 1, cutoffIdx-1)
-
-	// Build archive content
 	tid := "thread_id"
 	if len(threadID) > 0 && threadID[0] != "" {
 		tid = threadID[0]
 	}
-	archiveContent := buildArchiveBlock(1, cutoffIdx-1, stats, tid)
+	currentFlavors := selectCurrentSessionFlavors(flavors, threadID)
 
-	// Build result: blanked-first + archive + recent
-	result := make([]any, 0, 2+len(modified)-cutoffIdx)
-	result = append(result, blankFirstMessage(modified[0]))
-	result = append(result, map[string]any{
-		"role":    "user",
-		"content": archiveContent,
-	})
-	result = append(result, modified[cutoffIdx:]...)
+	renderAt := func(cut int) []any {
+		stats := extractStatsFromMessages(original, entryEnd, cut-1)
+		stats.SessionStart = sessionStart
+		stats.SessionEnd = sessionEnd
+		stats.Learnings = learnings
+		stats.Flavors = currentFlavors
+		stats.Digests = extractTimeline(original, entryEnd, cut-1)
+		stats.Commits = extractGitCommits(original, entryEnd, cut-1)
+		archiveContent := buildArchiveBlockBudgeted(entryEnd, cut-1, stats, tid, estimate, budget)
+		result := make([]any, 0, entryEnd+1+len(modified)-cut)
+		// F1 (Phase-5 consequence): never emit user(entry-tail) -> user(archive)
+		// adjacency. When the entry tail ends on a user message, merge the
+		// archive text into a COPY of that message (original bytes untouched)
+		// instead of inserting a second consecutive user turn.
+		if entryEnd > 0 {
+			if last, ok := modified[entryEnd-1].(map[string]any); ok && last["role"] == "user" {
+				merged := mergeArchiveTextIntoUser(last, archiveContent)
+				result = append(result, modified[:entryEnd-1]...)
+				result = append(result, merged)
+				result = append(result, modified[cut:]...)
+				return result
+			}
+		}
+		result = append(result, modified[:entryEnd]...)
+		result = append(result, map[string]any{
+			"role":    "user",
+			"content": archiveContent,
+		})
+		result = append(result, modified[cut:]...)
+		return result
+	}
 
+	result := renderAt(cutoffIdx)
+	if estimate == nil || budget <= 0 {
+		return result
+	}
+	// One adjustment pass with rendered sizes (no repeated daemon RPCs):
+	// the archive was rendered above, so its true size is known. Move the
+	// cutoff by whole pair-closed units until the final estimator total
+	// fits the budget, or give slack back to the tail when the caller
+	// reserved more (cap+guide) than the render actually used. The current
+	// order (last plain user message) is never collapsed over.
+	measure := func(msgs []any) int {
+		total := 0
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok {
+				total += estimateMessageContentTokens(mm, func(t string) int { return estimate(t) })
+			} else {
+				total += perMessageOverhead
+			}
+		}
+		return total
+	}
+	msgTokens := func(m any) int {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			return perMessageOverhead
+		}
+		return estimateMessageContentTokens(mm, func(t string) int { return estimate(t) })
+	}
+	currentOrder := lastPlainUserIndex(modified)
+	cut := cutoffIdx
+	// Bounded adjustment: at most 3 re-renders beyond the first render.
+	// Repeated full rescans of a huge history are a proxy-wide DoS vector;
+	// beyond the bound the diagnosis path reports honesty instead.
+	for iter := 0; iter < 3; iter++ {
+		final := measure(result)
+		if final == budget {
+			break
+		}
+		if final > budget {
+			overshoot := final - budget
+			advanced := false
+			acc := 0
+			for cut < len(modified) && acc < overshoot {
+				next := advanceCutoffPastPair(modified, cut)
+				if next <= cut {
+					break
+				}
+				if currentOrder >= 0 && next > currentOrder {
+					break
+				}
+				for i := cut; i < next; i++ {
+					acc += msgTokens(modified[i])
+				}
+				cut = next
+				advanced = true
+			}
+			if !advanced {
+				break
+			}
+			result = renderAt(cut)
+			continue
+		}
+		// final < budget: give free space back to the tail by moving the
+		// cutoff backwards over whole units that fit the slack. The
+		// re-render below (next iteration) prices any archive growth from
+		// the wider range; overshoot then walks forward again, bounded.
+		slack := budget - final
+		moved := false
+		acc := 0
+		for cut > entryEnd {
+			prev := retreatCutoffBeforePair(modified, cut)
+			if prev >= cut || prev <= entryEnd {
+				break
+			}
+			unit := 0
+			for i := prev; i < cut; i++ {
+				unit += msgTokens(modified[i])
+			}
+			if acc+unit > slack {
+				break
+			}
+			acc += unit
+			cut = prev
+			moved = true
+		}
+		if !moved {
+			break
+		}
+		result = renderAt(cut)
+	}
 	return result
 }
 
-// blankFirstMessage returns a shallow copy of the first message with its
-// content replaced by "-". The proxy assembles requests in Anthropic API
-// shape — system is a separate top-level field, so messages[0] is in fact
-// the original first user turn. Without blanking, the model latches onto
-// stale opening framing in every collapsed session. Blanking content while
-// preserving role keeps the cache prefix byte-stable on subsequent requests
-// (one-time cache invalidation on the first collapse after deploy).
+// mergeArchiveTextIntoUser returns a copy of msg with archiveText appended
+// as a text block (string content becomes [text, archive]; block content
+// gains a trailing text block). The original message is never mutated, so
+// frozen-prefix bytes outside the seam stay identical.
+func mergeArchiveTextIntoUser(msg map[string]any, archiveText string) map[string]any {
+	out := make(map[string]any, len(msg))
+	for k, v := range msg {
+		out[k] = v
+	}
+	switch c := msg["content"].(type) {
+	case string:
+		out["content"] = []any{
+			map[string]any{"type": "text", "text": c},
+			map[string]any{"type": "text", "text": archiveText},
+		}
+	case []any:
+		blocks := make([]any, 0, len(c)+1)
+		blocks = append(blocks, c...)
+		blocks = append(blocks, map[string]any{"type": "text", "text": archiveText})
+		out["content"] = blocks
+	default:
+		out["content"] = []any{
+			c,
+			map[string]any{"type": "text", "text": archiveText},
+		}
+	}
+	return out
+}
+
+func lastPlainUserIndex(messages []any) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		m, ok := messages[i].(map[string]any)
+		if ok && m["role"] == "user" && !hasToolResultContent(m["content"]) {
+			return i
+		}
+	}
+	return -1
+}
+
+func collapseIsToolResultMessage(m any) bool {
+	mm, ok := m.(map[string]any)
+	return ok && mm["role"] == "user" && hasToolResultContent(mm["content"])
+}
+
+// advanceCutoffPastPair moves cut one whole unit forward: at least one
+// message, plus any following tool_result messages (their tool_use stays
+// behind the new cutoff, so the kept tail never starts with an orphan).
+func advanceCutoffPastPair(messages []any, cut int) int {
+	next := cut + 1
+	for next < len(messages) && collapseIsToolResultMessage(messages[next]) {
+		next++
+	}
+	return next
+}
+
+// retreatCutoffBeforePair moves cut one whole unit backward: the new tail
+// starts at a tool_use (or plain message), never at a tool_result whose
+// tool_use would be left behind in the archive.
+func retreatCutoffBeforePair(messages []any, cut int) int {
+	prev := cut - 1
+	for prev >= 1 && collapseIsToolResultMessage(messages[prev]) {
+		prev--
+	}
+	return prev
+}
+
+// selectCurrentSessionFlavors keeps only flavors belonging to the current
+// session (fail-closed when a thread id is known). A2 delivers chronological
+// session flavors in the existing format; A4 must not assign another
+// session's prose by timestamp. Wildcard entries (empty SessionID, e.g.
+// pulse recaps merged upstream) stay: they carry no competing assignment.
+func selectCurrentSessionFlavors(flavors []ArchiveSessionFlavor, threadID []string) []ArchiveSessionFlavor {
+	tid := ""
+	if len(threadID) > 0 {
+		tid = threadID[0]
+	}
+	if tid == "" {
+		return flavors
+	}
+	out := flavors[:0:0]
+	for _, f := range flavors {
+		if sessionIDMatch(f.SessionID, tid) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// sessionIDMatch folds the agent prefix onto the bare ses_ id: storage echoes
+// the stored session_id verbatim, and a flavor may be stored bare while the
+// thread id carries "opencode:". Storage's sessionIDForms applies the same rule.
+func sessionIDMatch(a, b string) bool {
+	if a == b {
+		return true
+	}
+	strip := func(s string) string {
+		if i := strings.Index(s, "ses_"); i >= 0 {
+			return s[i:]
+		}
+		return s
+	}
+	sa, sb := strip(a), strip(b)
+	return sa != "" && sa == sb
+}
+
+// archiveTokenCap bounds the visible archive in estimator tokens:
+// at most 10% of the effective budget, at most 40000. Returns 0 when
+// uncapped (no budget supplied).
+func archiveTokenCap(budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	cap10 := budget / 10
+	if cap10 > 40000 {
+		return 40000
+	}
+	return cap10
+}
+
+// buildArchiveBlockBudgeted renders buildArchiveBlock and, when a cap
+// applies and the full render exceeds it, re-renders with whole-entry
+// selection (drop optional stats first, then oldest prose) until the
+// rendered size in estimator units fits. Entries are dropped whole, never
+// cut mid-entry; the header/marker always stays.
+func buildArchiveBlockBudgeted(start, end int, stats compactionStats, threadID string, estimate TokenEstimateFunc, budget int) string {
+	full := buildArchiveBlock(start, end, stats, threadID)
+	capTok := archiveTokenCap(budget)
+	if capTok == 0 || estimate == nil {
+		return full
+	}
+	measure := func(s string) int {
+		return estimate(s) + perMessageOverhead
+	}
+	if measure(full) <= capTok {
+		return full
+	}
+	// Whole-entry selection by size accounting, not by re-rendering the
+	// whole block per dropped entry (unbounded flavors would otherwise
+	// multiply render cost). Estimate each entry's rendered cost once,
+	// drop oldest-first until the sum fits, render exactly once.
+	entryCost := func(line string) int { return estimate(line) + 1 }
+	cost := 0
+	for _, f := range stats.Flavors {
+		cost += entryCost(f.Flavor)
+	}
+	for _, d := range stats.Digests {
+		cost += entryCost(d)
+	}
+	for _, c := range stats.Commits {
+		cost += entryCost(c.Message)
+	}
+	for _, l := range stats.Learnings {
+		cost += entryCost(l.Content)
+	}
+	// Header+framing+stats reserve estimated from the full render minus
+	// prose: keep dropping oldest prose until prose cost fits what is left.
+	framing := measure(full) - cost
+	if framing < 0 {
+		framing = measure(full)
+	}
+	remaining := cost - (capTok - framing)
+	trimmed := stats
+	drop := func() bool {
+		if trimmed.ToolStats != "" {
+			remaining -= entryCost(trimmed.ToolStats)
+			trimmed.ToolStats = ""
+			return true
+		}
+		if trimmed.FileStats != "" {
+			remaining -= entryCost(trimmed.FileStats)
+			trimmed.FileStats = ""
+			return true
+		}
+		if len(trimmed.Flavors) > 0 {
+			remaining -= entryCost(trimmed.Flavors[0].Flavor)
+			trimmed.Flavors = trimmed.Flavors[1:]
+			return true
+		}
+		if len(trimmed.Digests) > 0 {
+			remaining -= entryCost(trimmed.Digests[0])
+			trimmed.Digests = trimmed.Digests[1:]
+			return true
+		}
+		if len(trimmed.Commits) > 0 {
+			remaining -= entryCost(trimmed.Commits[0].Message)
+			trimmed.Commits = trimmed.Commits[1:]
+			return true
+		}
+		if len(trimmed.Learnings) > 0 {
+			remaining -= entryCost(trimmed.Learnings[0].Content)
+			trimmed.Learnings = trimmed.Learnings[1:]
+			return true
+		}
+		return false
+	}
+	for remaining > 0 && !isMinimalArchiveStats(trimmed) {
+		if !drop() {
+			break
+		}
+	}
+	rendered := buildArchiveBlock(start, end, trimmed, threadID)
+	if measure(rendered) <= capTok {
+		return rendered
+	}
+	// Accounting is approximate (headers/dates per entry vary); fall back to
+	// further whole-entry drops with re-render, bounded by entry count
+	// (each render is O(kept prose), drops shrink it — no unbounded loop).
+	for !isMinimalArchiveStats(trimmed) {
+		trimmed = trimOneArchiveEntry(trimmed)
+		rendered = buildArchiveBlock(start, end, trimmed, threadID)
+		if measure(rendered) <= capTok {
+			return rendered
+		}
+	}
+	minimal := compactionStats{SessionStart: stats.SessionStart, SessionEnd: stats.SessionEnd}
+	return buildArchiveBlock(start, end, minimal, threadID)
+}
+
+func isMinimalArchiveStats(s compactionStats) bool {
+	return s.ToolStats == "" && s.FileStats == "" &&
+		len(s.Flavors) == 0 && len(s.Digests) == 0 &&
+		len(s.Commits) == 0 &&
+		len(s.Learnings) == 0
+}
+
+// trimOneArchiveEntry drops exactly one optional unit, oldest first:
+// Tools, then Files, then the oldest flavor, then the oldest digest
+// (timeline fallback), then the oldest commit, then the oldest learning.
+func trimOneArchiveEntry(s compactionStats) compactionStats {
+	if s.ToolStats != "" {
+		s.ToolStats = ""
+		return s
+	}
+	if s.FileStats != "" {
+		s.FileStats = ""
+		return s
+	}
+	if len(s.Flavors) > 0 {
+		s.Flavors = s.Flavors[1:]
+		return s
+	}
+	if len(s.Digests) > 0 {
+		s.Digests = s.Digests[1:]
+		return s
+	}
+	if len(s.Commits) > 0 {
+		s.Commits = s.Commits[1:]
+		return s
+	}
+	if len(s.Learnings) > 0 {
+		s.Learnings = s.Learnings[1:]
+		return s
+	}
+	return s
+}
+
+// CollapseDiagnosis describes why a budgeted collapse could not bring the
+// payload inside the budget on the real path. The caller logs it; tests
+// assert on it. Kinds: "oversized-entry" (protected original order alone
+// too large), "over-budget" (final still above budget after the walk).
+type CollapseDiagnosis struct {
+	Kind        string
+	EntryEnd    int
+	FinalTokens int
+	Budget      int
+	EntryTokens int
+}
+
+// DiagnoseCollapseHonesty reports whether msgs still exceed budget after a
+// collapse attempt (used by tests and the oversized-diagnosis path).
+func DiagnoseCollapseHonesty(msgs []any, estimate TokenEstimateFunc, budget int) (CollapseDiagnosis, bool) {
+	if estimate == nil || budget <= 0 {
+		return CollapseDiagnosis{}, false
+	}
+	total := 0
+	for _, m := range msgs {
+		if mm, ok := m.(map[string]any); ok {
+			total += estimateMessageContentTokens(mm, func(t string) int { return estimate(t) })
+		} else {
+			total += perMessageOverhead
+		}
+	}
+	if total <= budget {
+		return CollapseDiagnosis{}, false
+	}
+	entryEnd := protectedEntryEndBudgeted(msgs, estimate, budget)
+	entryTok := 0
+	for _, m := range msgs[:entryEnd] {
+		if mm, ok := m.(map[string]any); ok {
+			entryTok += estimateMessageContentTokens(mm, func(t string) int { return estimate(t) })
+		} else {
+			entryTok += perMessageOverhead
+		}
+	}
+	kind := "over-budget"
+	if entryTok >= budget {
+		kind = "oversized-entry"
+	}
+	return CollapseDiagnosis{Kind: kind, EntryEnd: entryEnd, FinalTokens: total, Budget: budget, EntryTokens: entryTok}, true
+}
+
+// blankFirstMessage is retained only for callers that still reference the
+// pre-#137242 contract in tests; production collapse no longer blanks the
+// first order (#137242: protected entry verbatim).
 func blankFirstMessage(m any) any {
 	src, ok := m.(map[string]any)
 	if !ok {

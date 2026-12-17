@@ -33,15 +33,35 @@ func ensureSystemArray(req map[string]any) []any {
 	return arr
 }
 
-// AppendSystemBlock adds a tagged text block to the system array.
+// AppendSystemBlock adds a tagged text block to the system array. Every tag
+// in use is a singleton (identity, briefing, codemap, plan-nudge,
+// capabilities-available, narrative): if a block with the same tag is
+// already present — a retry, or a client that echoes the proxied body back
+// with an older snapshot — it is replaced in place instead of appended a
+// second time. Duplicate or stale blocks would rewrite the system prompt
+// bytes the pipeline is required to keep stable.
 func AppendSystemBlock(req map[string]any, tag, content string) {
 	blocks := ensureSystemArray(req)
 	if blocks == nil {
 		return
 	}
+	text := blockText(tag, content)
+	prefix := "[" + tag + "]"
+	for i, b := range blocks {
+		bm, ok := b.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := bm["text"].(string); strings.HasPrefix(t, prefix) {
+			bm["text"] = text
+			blocks[i] = bm
+			req["system"] = blocks
+			return
+		}
+	}
 	block := map[string]any{
 		"type": "text",
-		"text": blockText(tag, content),
+		"text": text,
 	}
 	req["system"] = append(blocks, block)
 }
