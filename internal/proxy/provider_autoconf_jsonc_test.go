@@ -80,7 +80,7 @@ func TestMaybePatchOpenCodeBaseURL_PreservesCommentsAndOrder(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	patched, err := maybePatchOpenCodeBaseURL(path, active)
+	patched, err := maybePatchOpenCodeBaseURL(path, active, nil)
 	if err != nil {
 		t.Fatalf("maybePatchOpenCodeBaseURL: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestMaybePatchOpenCodeBaseURL_CreatesOptionsBlock(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	patched, err := maybePatchOpenCodeBaseURL(path, active)
+	patched, err := maybePatchOpenCodeBaseURL(path, active, nil)
 	if err != nil || patched != 1 {
 		t.Fatalf("patched=%d err=%v, want 1 and no error", patched, err)
 	}
@@ -160,6 +160,95 @@ func TestMaybePatchOpenCodeBaseURL_CreatesOptionsBlock(t *testing.T) {
 	}
 	if cfg.Provider["deepseek"].Options["baseURL"] != "http://localhost:9099/v1" {
 		t.Errorf("baseURL missing after creating options block:\n%s", data)
+	}
+}
+
+// google-ai-plan is OpenCode's internal OAuth provider: it has no entry in
+// models.json and no auth.json credential (tokens live in OpenCode's V2
+// credential DB), so discovery from models.json alone never sees it. A block
+// the user configured under that id must still be patched — to the /v1beta
+// base the Gemini Interactions wire needs — without requiring credentials.
+func TestMaybePatchOpenCodeBaseURL_PatchesGoogleAIPlanToV1beta(t *testing.T) {
+	home := los39WriteHome(t, los39ModelsJSON, "opencode.json", `{
+  "provider": {
+    "google-ai-plan": {
+      "options": {
+        "timeout": 600000
+      }
+    }
+  }
+}`, los39AuthJSON)
+	path := filepath.Join(home, ".config", "opencode", "opencode.json")
+
+	patched, err := maybePatchOpenCodeBaseURL(path, nil, []string{"google-ai-plan"})
+	if err != nil {
+		t.Fatalf("maybePatchOpenCodeBaseURL: %v", err)
+	}
+	if patched != 1 {
+		t.Fatalf("patched = %d, want 1", patched)
+	}
+
+	data, _ := os.ReadFile(path)
+	var cfg struct {
+		Provider map[string]struct {
+			Options map[string]any `json:"options"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("patched config does not parse: %v\n%s", err, data)
+	}
+	if got := cfg.Provider["google-ai-plan"].Options["baseURL"]; got != "http://localhost:9099/v1beta" {
+		t.Errorf("google-ai-plan baseURL = %v, want the /v1beta proxy URL\n%s", got, data)
+	}
+	if got := cfg.Provider["google-ai-plan"].Options["timeout"]; got != float64(600000) {
+		t.Errorf("timeout lost: %v\n%s", got, data)
+	}
+}
+
+// A configured google block with credentials gets the same /v1beta base;
+// an existing baseURL is never overwritten, and a provider the user never
+// configured is never inserted.
+func TestMaybePatchOpenCodeBaseURL_PatchesGoogleToV1BetaKeepsExisting(t *testing.T) {
+	home := los39WriteHome(t, los39ModelsJSON, "opencode.jsonc", `{
+  "provider": {
+    // google with credentials in auth.json
+    "google": {
+      "apiKey": "sk-g"
+    },
+    "google-ai-plan": {
+      "options": {
+        "baseURL": "https://custom.example/v1beta"
+      }
+    }
+  }
+}`, los39AuthJSON)
+	path := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
+
+	patched, err := maybePatchOpenCodeBaseURL(path, nil, []string{"google"})
+	if err != nil {
+		t.Fatalf("maybePatchOpenCodeBaseURL: %v", err)
+	}
+	if patched != 1 {
+		t.Fatalf("patched = %d, want 1 (only google; the existing baseURL stays)", patched)
+	}
+
+	data, _ := os.ReadFile(path)
+	var cfg struct {
+		Provider map[string]struct {
+			Options map[string]any `json:"options"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal(blankJSONCNoise(data), &cfg); err != nil {
+		t.Fatalf("patched config does not parse: %v\n%s", err, data)
+	}
+	if got := cfg.Provider["google"].Options["baseURL"]; got != "http://localhost:9099/v1beta" {
+		t.Errorf("google baseURL = %v, want the /v1beta proxy URL\n%s", got, data)
+	}
+	if got := cfg.Provider["google-ai-plan"].Options["baseURL"]; got != "https://custom.example/v1beta" {
+		t.Errorf("existing google-ai-plan baseURL overwritten: %v\n%s", got, data)
+	}
+	if _, ok := cfg.Provider["deepseek"]; ok {
+		t.Errorf("a provider the user never configured was inserted:\n%s", data)
 	}
 }
 
@@ -182,7 +271,9 @@ func TestLoadOpenCodeConfig_ParsesJSONC(t *testing.T) {
 
 // YM-145: runAutoDiscovery logged len(seen) as the patched count, but `seen` had
 // just been rebuilt from the INACTIVE provider list. The log claimed to patch
-// providers that were never touched.
+// providers that were never touched. The expectation now counts deepseek
+// (/v1) plus google (/v1beta, credentialed in the fixture); anthropic stays
+// untouched and must not count.
 func TestRunAutoDiscovery_ReportsActuallyPatchedCount(t *testing.T) {
 	home := los39WriteHome(t, los39ModelsJSON, "opencode.jsonc", los39JSONCConfig(), los39AuthJSON)
 	_ = home
@@ -198,7 +289,28 @@ func TestRunAutoDiscovery_ReportsActuallyPatchedCount(t *testing.T) {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "patched opencode config: set baseURL for 1 providers") {
-		t.Errorf("patch log must report the 1 provider that was actually patched (2 inactive providers must not count):\n%s", out)
+	if !strings.Contains(out, "patched opencode config: set baseURL for 2 providers") {
+		t.Errorf("patch log must report the 2 providers that were actually patched (deepseek + google; anthropic must not count):\n%s", out)
+	}
+
+	// The google patch must land on /v1beta, not the OpenAI /v1 base.
+	cfgPath := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read patched config: %v", err)
+	}
+	var cfg struct {
+		Provider map[string]struct {
+			Options map[string]any `json:"options"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal(blankJSONCNoise(data), &cfg); err != nil {
+		t.Fatalf("patched config does not parse: %v\n%s", err, data)
+	}
+	if got := cfg.Provider["google"].Options["baseURL"]; got != proxyBaseURLV1Beta {
+		t.Errorf("google baseURL = %v, want %q\n%s", got, proxyBaseURLV1Beta, data)
+	}
+	if got := cfg.Provider["deepseek"].Options["baseURL"]; got != proxyBaseURLV1 {
+		t.Errorf("deepseek baseURL = %v, want %q\n%s", got, proxyBaseURLV1, data)
 	}
 }

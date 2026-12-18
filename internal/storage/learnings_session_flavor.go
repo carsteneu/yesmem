@@ -2,41 +2,87 @@ package storage
 
 import (
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/carsteneu/yesmem/internal/models"
 )
 
-// GetSessionFlavorsForSession returns all distinct flavors for a single session, chronologically.
-// Unlike GetSessionFlavorsSince (which groups by session_id for multi-session overview),
-// this returns all phase flavors within one session to show its evolution.
+// GetSessionFlavorsForSession returns the phase prose of a single session in
+// chronological order. Unlike GetSessionFlavorsSince (which groups by
+// session_id for a multi-session overview), this shows the session's own
+// evolution: consecutive identical flavors collapse into one run, but a
+// flavor that returns after a different one (A-B-A) appears again. Equal
+// created_at values keep insertion order via id, so the result is
+// reproducible.
+//
+// The session id is matched in the forms the store actually carries: the
+// proxy queries with the "opencode:<ses>" thread id, while learnings
+// extracted from the indexer carry the bare ses_ id. A bare ses_ lookup
+// therefore also matches rows stored under the opencode: prefix (and the
+// reverse), mirroring stripAgentPrefix's tolerance. Stored ids are echoed
+// back unchanged.
 func (s *Store) GetSessionFlavorsForSession(sessionID string) ([]map[string]any, error) {
-	query := `SELECT session_flavor, MIN(created_at) as first_seen
+	ids := sessionIDForms(sessionID)
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	// Placeholder order in the query below: the expiry bound first, then the
+	// session ids. RecallableLearningSQL carries no placeholder of its own.
+	args = append(args, fmtTime(time.Now()))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := fmt.Sprintf(`SELECT session_flavor, created_at, session_id
 		FROM learnings
-		WHERE superseded_by IS NULL
+		WHERE `+models.RecallableLearningSQL+`
 		AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
-		AND session_id = ?
+		AND session_id IN (%s)
 		AND length(session_flavor) > 0
-		GROUP BY session_flavor
-		ORDER BY first_seen ASC`
+		ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ","))
 
-	rows, err := s.readerDB().Query(query, fmtTime(time.Now()), sessionID)
+	rows, err := s.readerDB().Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("get session flavors for session: %w", err)
 	}
 	defer rows.Close()
 
 	var results []map[string]any
+	previous := ""
 	for rows.Next() {
-		var flavor, createdAt string
-		if err := rows.Scan(&flavor, &createdAt); err != nil {
+		var flavor, createdAt, storedSessionID string
+		if err := rows.Scan(&flavor, &createdAt, &storedSessionID); err != nil {
 			continue
 		}
+		if len(results) > 0 && flavor == previous {
+			continue
+		}
+		previous = flavor
 		results = append(results, map[string]any{
 			"session_flavor": flavor,
 			"created_at":     createdAt,
-			"session_id":     sessionID,
+			"session_id":     storedSessionID,
 		})
 	}
 	return results, nil
+}
+
+// sessionIDForms lists the stored-id spellings that can name one session:
+// the id as given, plus its bare form when a backend prefix is present and
+// its opencode: form when a bare ses_ id is given. A widened form is added
+// only when it is a complete ses_ id (bare != "" and len >= sesIDLength) —
+// a truncated or foreign id must not silently widen the lookup to rows it
+// does not name. "opencode:" alone therefore stays a single-form lookup.
+func sessionIDForms(sessionID string) []string {
+	forms := []string{sessionID}
+	if bare := stripAgentPrefix(sessionID); bare != sessionID &&
+		strings.HasPrefix(bare, "ses_") && len(bare) >= sesIDLength {
+		return append(forms, bare)
+	}
+	if strings.HasPrefix(sessionID, "ses_") && len(sessionID) >= sesIDLength {
+		forms = append(forms, "opencode:"+sessionID)
+	}
+	return forms
 }
 
 // UpdateSessionFlavorOnlyEmpty sets session_flavor only on learnings that don't already have one.

@@ -150,7 +150,7 @@ func TestCollapseCutoffHoldSurvivesPrefixInvalidation(t *testing.T) {
 		t.Fatalf("first cutoff = (%d, %t), want a fresh non-zero decision", first, held)
 	}
 
-	s.invalidateThreadCaches("tid", "", "", "")
+	s.invalidateThreadCaches("tid", "", "", "", false)
 
 	// A larger budget asks to keep more history: the fresh cutoff would move
 	// backwards, which is the move the hold refuses.

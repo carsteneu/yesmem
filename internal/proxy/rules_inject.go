@@ -110,6 +110,19 @@ func (s *Server) rulesInjectAfterCollapse(threadID, project string) string {
 // entry on every path it writes a flag), so trimming the token map and dropping
 // the orphans is enough. Orphans exist only after a trim here, so a call that
 // removed nothing has nothing left to sweep.
+// peekRulesAfterCollapse returns the block rulesInjectAfterCollapse would inject
+// after this collapse, without changing injection state. The collapse budget
+// uses it to reserve the reminder's token cost before the cut is chosen.
+func (s *Server) peekRulesAfterCollapse(threadID, project string) string {
+	s.rulesMu.Lock()
+	injected := s.rulesCollapseInjected[threadID]
+	s.rulesMu.Unlock()
+	if injected {
+		return ""
+	}
+	return s.getRulesBlock(project)
+}
+
 func (s *Server) pruneRulesThreads() {
 	if len(s.rulesTokenCount) <= maxThreadStates {
 		return

@@ -890,6 +890,7 @@ func Default() *Config {
 			ModelFeatures: map[string]*FeatureGates{
 				"claude":   {SkillEval: true, Briefing: true, RulesReminder: true, PlanCheckpoint: true, ThinkReminder: true, Timestamps: false, AssocContext: true, LoopWarning: true},
 				"deepseek": {SkillEval: true, Briefing: true, RulesReminder: true, PlanCheckpoint: false, ThinkReminder: true, Timestamps: true, AssocContext: true, LoopWarning: true},
+				"gemini":   {SkillEval: true, Briefing: true, RulesReminder: true, PlanCheckpoint: false, ThinkReminder: false, Timestamps: true, AssocContext: true, LoopWarning: true},
 				"glm":      {SkillEval: true, Briefing: true, RulesReminder: true, PlanCheckpoint: false, ThinkReminder: true, Timestamps: true, AssocContext: true, LoopWarning: true},
 				"gpt":      {SkillEval: true, Briefing: true, RulesReminder: true, PlanCheckpoint: false, ThinkReminder: false, Timestamps: false, AssocContext: true, LoopWarning: true},
 				"openai":   {SkillEval: true, Briefing: true, RulesReminder: true, PlanCheckpoint: false, ThinkReminder: false, Timestamps: false, AssocContext: true, LoopWarning: true},

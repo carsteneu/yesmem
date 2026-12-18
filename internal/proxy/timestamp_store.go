@@ -29,6 +29,7 @@ type TimestampMeta struct {
 	SkillEval      string `json:"se,omitempty"` // skill-eval text (stored once, replayed idempotent)
 	Rules          string `json:"ru,omitempty"` // rules reminder text (stored once, replayed idempotent)
 	AssocContext   string `json:"ac,omitempty"` // associative context from hybrid_search (stored once, replayed idempotent)
+	AssocAnchor    string `json:"aa,omitempty"` // full-message hash before annotation; binds every frozen hint on this entry (assoc and pure-hint alike)
 	DocContext     string `json:"dc,omitempty"` // doc context from docs_search (stored once, replayed idempotent)
 	LoopWarning    string `json:"lw,omitempty"` // loop detection warning (stored once, replayed idempotent)
 	PlanCheckpoint string `json:"pc,omitempty"` // plan checkpoint reminder (stored once, replayed idempotent)
@@ -232,7 +233,7 @@ func scrubThreadLocked(tt *threadTimestamps) int {
 		if meta == nil {
 			continue
 		}
-		if meta.ThinkReminder == "" && meta.Rules == "" && meta.AssocContext == "" &&
+		if meta.ThinkReminder == "" && meta.Rules == "" && meta.AssocContext == "" && meta.AssocAnchor == "" &&
 			meta.DocContext == "" && meta.LoopWarning == "" && meta.PlanCheckpoint == "" && meta.PlanNudge == "" &&
 			meta.DocsHint == "" && meta.Channel == "" {
 			continue
@@ -244,6 +245,7 @@ func scrubThreadLocked(tt *threadTimestamps) int {
 		clean.ThinkReminder = ""
 		clean.Rules = ""
 		clean.AssocContext = ""
+		clean.AssocAnchor = ""
 		clean.DocContext = ""
 		clean.LoopWarning = ""
 		clean.PlanCheckpoint = ""
@@ -286,6 +288,14 @@ func BuildMeta(msgN int, meta *TimestampMeta) string {
 		parts = append(parts, "[ts-hint] "+TimestampHint)
 	}
 
+	return meta.renderHints(parts)
+}
+
+func (meta *TimestampMeta) hints() string {
+	return meta.renderHints(nil)
+}
+
+func (meta *TimestampMeta) renderHints(parts []string) string {
 	if meta != nil {
 		if meta.ThinkReminder != "" {
 			parts = append(parts, "[think-reminder] "+meta.ThinkReminder)
@@ -328,6 +338,159 @@ func BuildMeta(msgN int, meta *TimestampMeta) string {
 	return strings.Join(parts, "\n")
 }
 
+// replayFrozenContextGated restores every frozen user/tool entry that
+// carries an anchor — assoc hits and pure-hint entries (skill-eval/think/
+// rules/…) alike — when the anchor proves the message is unchanged. Pure-
+// hint entries exist when a turn had no assoc hit; without this replay
+// their first delivery (which may include a [time] BuildMeta line) would
+// vanish on the next request and rewrite the cached prefix. A frozen
+// entry renders only the hints whose features are currently on.
+
+// replayFrozenContextGated is replayFrozenContext with feature gates: a
+// frozen entry renders only the hints whose features are currently on.
+// An entry whose every hint is gated off renders nothing — a disabled
+// feature must not keep reaching the prompt from the store.
+func (ts *TimestampStore) replayFrozenContextGated(threadID string, msgs []any, offset, stubsCount int, withTimestamps bool, gates *replayGates) bool {
+	return ts.replayFrozenContextMode(threadID, msgs, offset, stubsCount, withTimestamps, gates)
+}
+
+type replayGates struct {
+	assoc, skill, think, rules bool
+	loopWarn, planCheckpoint   bool
+}
+
+// gatedHints renders only the enabled subset of an entry's hints.
+func (g *replayGates) gatedHints(entry *TimestampMeta) string {
+	if g == nil {
+		return entry.hints()
+	}
+	var parts []string
+	if g.think && entry.ThinkReminder != "" {
+		parts = append(parts, "[think-reminder] "+entry.ThinkReminder)
+	}
+	if g.skill && entry.SkillEval != "" {
+		if strings.HasPrefix(entry.SkillEval, "[skill-eval]") {
+			parts = append(parts, entry.SkillEval)
+		} else {
+			parts = append(parts, "[skill-eval] "+entry.SkillEval)
+		}
+	}
+	if g.rules && entry.Rules != "" {
+		parts = append(parts, "[rules] "+entry.Rules)
+	}
+	if g.assoc && entry.AssocContext != "" {
+		parts = append(parts, "[assoc-context] "+entry.AssocContext)
+	}
+	if entry.DocContext != "" {
+		parts = append(parts, "[doc-context] "+entry.DocContext)
+	}
+	if g.loopWarn && entry.LoopWarning != "" {
+		parts = append(parts, "[loop-warning] "+entry.LoopWarning)
+	}
+	if g.planCheckpoint && entry.PlanCheckpoint != "" {
+		parts = append(parts, "[plan-checkpoint] "+entry.PlanCheckpoint)
+	}
+	if entry.PlanNudge != "" {
+		parts = append(parts, "[plan-nudge] "+entry.PlanNudge)
+	}
+	if entry.DocsHint != "" {
+		parts = append(parts, "[docs-hint] "+entry.DocsHint)
+	}
+	if entry.Channel != "" {
+		parts = append(parts, "[channel] "+entry.Channel)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (ts *TimestampStore) replayFrozenContextMode(threadID string, msgs []any, offset, stubsCount int, withTimestamps bool, gates *replayGates) bool {
+	for i := stubsCount; i < len(msgs); i++ {
+		msg, _ := msgs[i].(map[string]any)
+		if msg["role"] != "user" && msg["role"] != "tool" {
+			continue
+		}
+		entry, _ := ts.Get(threadID, offset+i+1)
+		if entry == nil || entry.AssocAnchor == "" {
+			continue
+		}
+		// Message positions can be reused after edits; the retry fingerprint covers only 200 bytes.
+		if entry.AssocAnchor == collapseAnchor(msgs, i+1) {
+			hintText := gates.gatedHints(entry)
+			if hintText == "" {
+				// Every hint is gated off: nothing to render, but the
+				// message is unchanged — reporting replayed stops the
+				// caller from re-freezing and losing the anchor.
+				if i == len(msgs)-1 {
+					return true
+				}
+				continue
+			}
+			// Retry/flip: the client may resend bytes that already carry
+			// the delivered hints as prefix. Prepending again would
+			// duplicate them; count it as replayed instead.
+			if text := extractTextFromMessage(msg); strings.HasPrefix(text, hintText+"\n") {
+				if i == len(msgs)-1 {
+					return true
+				}
+				continue
+			}
+			if withTimestamps {
+				// BuildMeta renders every field; with gates off a disabled
+				// hint must not ride along, so render the gated subset on
+				// the timestamp line instead.
+				if gates == nil {
+					prependMeta(msg, BuildMeta(offset+i+1, entry))
+				} else {
+					scrubbed := *entry
+					if !gates.think {
+						scrubbed.ThinkReminder = ""
+					}
+					if !gates.skill {
+						scrubbed.SkillEval = ""
+					}
+					if !gates.rules {
+						scrubbed.Rules = ""
+					}
+					if !gates.assoc {
+						scrubbed.AssocContext = ""
+					}
+					if !gates.loopWarn {
+						scrubbed.LoopWarning = ""
+					}
+					if !gates.planCheckpoint {
+						scrubbed.PlanCheckpoint = ""
+					}
+					prependMeta(msg, BuildMeta(offset+i+1, &scrubbed))
+				}
+			} else {
+				prependMeta(msg, hintText)
+			}
+		} else if i == len(msgs)-1 {
+			gated := gates.gatedHints(entry)
+			if gated == "" {
+				return true
+			}
+			text := extractTextFromMessage(msg)
+			// Retry after a gate flip: the client resends bytes that
+			// already carry the (then-enabled) hints. Detect that as
+			// replayed instead of prepending a second copy.
+			if strings.HasPrefix(text, gated+"\n") {
+				return true
+			}
+			// Same for the ungated delivery (gate was on, then flipped):
+			// the full stored hints are already the message prefix.
+			full := entry.hints()
+			if full != "" && strings.HasPrefix(text, full+"\n") {
+				return true
+			}
+			return false
+		}
+		if i == len(msgs)-1 {
+			return true
+		}
+	}
+	return false
+}
+
 // InjectTimestamps injects [msg:N] (+ timestamp/delta if available) on messages.
 // msg:N = offset + position among ALL messages (not just user). Returns injection count.
 // stubsCount: frozen stubs at the start of the array are skipped (already annotated).
@@ -351,6 +514,99 @@ func InjectTimestamps(store *TimestampStore, threadID string, msgs []any, endIdx
 		stripMetaPrefix(msg) // remove any existing [timestamp] [msg:N] [+delta] prefix
 		msgN := offset + i + 1
 		meta, _ := store.Get(threadID, msgN)
+		// A frozen entry is bound to the exact message it was delivered
+		// on. Positions are reused after edits, so a stored entry whose
+		// anchor no longer matches this message must not render ANY of
+		// its hints into it — the anchor binds every hint field. An entry
+		// without an anchor (frozen by a build that did not set one) is
+		// equally unverifiable and is scrubbed the same way.
+		if meta != nil && meta.hints() != "" &&
+			(meta.AssocAnchor == "" || meta.AssocAnchor != collapseAnchor(msgs, i+1)) {
+			scrubbed := *meta
+			scrubbed.AssocContext = ""
+			scrubbed.SkillEval = ""
+			scrubbed.ThinkReminder = ""
+			scrubbed.Rules = ""
+			scrubbed.DocContext = ""
+			scrubbed.LoopWarning = ""
+			scrubbed.PlanCheckpoint = ""
+			scrubbed.PlanNudge = ""
+			scrubbed.DocsHint = ""
+			scrubbed.Channel = ""
+			scrubbed.AssocAnchor = ""
+			meta = &scrubbed
+		}
+		prependMeta(msg, BuildMeta(msgN, meta))
+		injected++
+	}
+	return injected
+}
+
+// InjectTimestampsGated is InjectTimestamps with feature gates: a frozen
+// hint whose feature is off must not reach the wire from the store.
+func InjectTimestampsGated(store *TimestampStore, threadID string, msgs []any, endIdx, offset, stubsCount int, gates *replayGates) int {
+	if store == nil {
+		return 0
+	}
+	if endIdx > len(msgs) {
+		endIdx = len(msgs)
+	}
+	injected := 0
+	for i := 0; i < endIdx; i++ {
+		msg, ok := msgs[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		if i < stubsCount {
+			continue // frozen stubs already have persistent annotations
+		}
+		stripMetaPrefix(msg) // remove any existing [timestamp] [msg:N] [+delta] prefix
+		msgN := offset + i + 1
+		meta, _ := store.Get(threadID, msgN)
+		// A frozen entry is bound to the exact message it was delivered
+		// on. Positions are reused after edits, so a stored entry whose
+		// anchor no longer matches this message must not render ANY of
+		// its hints into it — the anchor binds every hint field. An entry
+		// without an anchor (frozen by a build that did not set one) is
+		// equally unverifiable and is scrubbed the same way.
+		if meta != nil && meta.hints() != "" &&
+			(meta.AssocAnchor == "" || meta.AssocAnchor != collapseAnchor(msgs, i+1)) {
+			scrubbed := *meta
+			scrubbed.AssocContext = ""
+			scrubbed.SkillEval = ""
+			scrubbed.ThinkReminder = ""
+			scrubbed.Rules = ""
+			scrubbed.DocContext = ""
+			scrubbed.LoopWarning = ""
+			scrubbed.PlanCheckpoint = ""
+			scrubbed.PlanNudge = ""
+			scrubbed.DocsHint = ""
+			scrubbed.Channel = ""
+			scrubbed.AssocAnchor = ""
+			meta = &scrubbed
+		}
+		if meta != nil && gates != nil {
+			scrubbed := *meta
+			if !gates.think {
+				scrubbed.ThinkReminder = ""
+			}
+			if !gates.skill {
+				scrubbed.SkillEval = ""
+			}
+			if !gates.rules {
+				scrubbed.Rules = ""
+			}
+			if !gates.assoc {
+				scrubbed.AssocContext = ""
+			}
+			if !gates.loopWarn {
+				scrubbed.LoopWarning = ""
+			}
+			if !gates.planCheckpoint {
+				scrubbed.PlanCheckpoint = ""
+			}
+			meta = &scrubbed
+		}
 		prependMeta(msg, BuildMeta(msgN, meta))
 		injected++
 	}

@@ -1462,6 +1462,16 @@ proxy:
       think_reminder: true
       think_reminder_min_chars: 0
       timestamps: true
+    gemini:
+      assoc_context: true
+      briefing: true
+      loop_warning: true
+      plan_checkpoint: false
+      rules_reminder: true
+      skill_eval: true
+      think_reminder: false
+      think_reminder_min_chars: 0
+      timestamps: true
     gpt:
       assoc_context: true
       briefing: true
@@ -1498,7 +1508,6 @@ proxy:
 forked_agents:
   enabled: false
   model: sonnet
-  debug: false
 
   # Minimum tokens in conversation before first fork fires.
   # Lower = more frequent extraction, higher cost.

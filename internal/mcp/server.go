@@ -1564,6 +1564,8 @@ func (s *Server) registerTools() {
 			mcplib.WithDescription("Expand archived conversation segments back into context. Use when a stub or collapsed block needs more detail. Filter by search query or message range."),
 			mcplib.WithString("query", mcplib.Description("Search query")),
 			mcplib.WithString("message_range", mcplib.Description("Message range")),
+			mcplib.WithNumber("message_offset", mcplib.Description("Offset")),
+			mcplib.WithNumber("message_limit", mcplib.Description("Limit")),
 		), s.proxyCallWithThreadID("expand_context", nil))
 
 	s.srv.AddTool(

@@ -58,15 +58,21 @@ func (h *Handler) handleGetSession(params map[string]any) Response {
 		if end > len(msgs) {
 			end = len(msgs)
 		}
-		return jsonResponse(map[string]any{
+		page := fullMessages(msgs[offset:end])
+		resp := map[string]any{
 			"session":        sess,
-			"messages":       fullMessages(msgs[offset:end]),
+			"messages":       page,
 			"total":          len(msgs),
 			"offset":         offset,
 			"limit":          limit,
 			"has_more":       end < len(msgs),
 			"subagent_count": subagentCount,
-		})
+		}
+		if trunc, hint := archivTruncHint(page); trunc {
+			resp["truncated"] = true
+			resp["hint"] = hint
+		}
+		return jsonResponse(resp)
 
 	default:
 		// full — returns untruncated content, but cap at 100 messages
@@ -80,7 +86,13 @@ func (h *Handler) handleGetSession(params map[string]any) Response {
 				"subagent_count": subagentCount,
 			})
 		}
-		return jsonResponse(map[string]any{"session": sess, "messages": fullMessages(msgs), "subagent_count": subagentCount})
+		all := fullMessages(msgs)
+		resp := map[string]any{"session": sess, "messages": all, "subagent_count": subagentCount}
+		if trunc, hint := archivTruncHint(all); trunc {
+			resp["truncated"] = true
+			resp["hint"] = hint
+		}
+		return jsonResponse(resp)
 	}
 }
 
@@ -151,6 +163,11 @@ type lightMsg struct {
 	FilePath    string `json:"file_path,omitempty"`
 	Timestamp   string `json:"timestamp"`
 	Sequence    int    `json:"sequence"`
+	// Truncated marks a preview that is shorter than the stored visible
+	// body; ContentBytes is the full visible length. The rest is reachable
+	// via expand_context message_offset/message_limit on this sequence.
+	Truncated    bool `json:"truncated,omitempty"`
+	ContentBytes int  `json:"content_bytes,omitempty"`
 }
 
 func lightMessages(msgs []models.Message) []lightMsg {
@@ -165,8 +182,20 @@ func lightMessagesWithLimit(msgs []models.Message, maxLen int) []lightMsg {
 	out := make([]lightMsg, len(msgs))
 	for i, m := range msgs {
 		content := m.Content
+		// Blob-only bodies (thinking migrated rows) fall back to the blob so
+		// full/paginated never render a blank line for a stored body.
+		if content == "" && len(m.ContentBlob) > 0 {
+			content = string(m.ContentBlob)
+		}
+		fullLen := len(content)
+		storedLen := len(content)
+		if len(m.ContentBlob) > len(content) {
+			storedLen = len(m.ContentBlob)
+		}
+		truncated := storedLen > fullLen
 		if maxLen > 0 && len(content) > maxLen {
-			content = content[:maxLen] + "... (truncated)"
+			content = previewString(content, maxLen) + "... (truncated)"
+			truncated = true
 		}
 		out[i] = lightMsg{
 			SourceAgent: m.SourceAgent,
@@ -177,9 +206,22 @@ func lightMessagesWithLimit(msgs []models.Message, maxLen int) []lightMsg {
 			FilePath:    m.FilePath,
 			Timestamp:   m.Timestamp.Format("2006-01-02T15:04:05Z"),
 			Sequence:    m.Sequence,
+			Truncated: truncated,
+			ContentBytes: storedLen,
 		}
 	}
 	return out
+}
+
+// archivTruncHint reports whether any returned message is a preview of a
+// longer stored body, and the exact retrieval instruction for it.
+func archivTruncHint(msgs []lightMsg) (bool, string) {
+	for _, m := range msgs {
+		if m.Truncated {
+			return true, fmt.Sprintf("Message seq %d is truncated (%d bytes stored). Fetch the rest via expand_context with message_range=\"%d-%d\" and message_offset/message_limit.", m.Sequence, m.ContentBytes, m.Sequence, m.Sequence)
+		}
+	}
+	return false, ""
 }
 
 func (h *Handler) handleListProjects() Response {

@@ -164,9 +164,15 @@ func extractRecentToolCalls(messages []any, maxN int) []ToolCallEntry {
 			// result has to be matched by tool_use_id: reading the message would
 			// attribute the failure of one parallel call to all of them.
 			callID, _ := b["id"].(string)
-			for j := i + 1; j < len(messages) && j <= i+2; j++ {
+			// Passthrough markers (Responses reasoning/compaction items) sit
+			// between a call and its output and carry no result: skip them so
+			// error attribution still reaches the answering message.
+			for j := i + 1; j < len(messages) && j <= i+4; j++ {
 				next, ok := messages[j].(map[string]any)
 				if !ok {
+					continue
+				}
+				if _, isMarker := next["_responses_passthrough"]; isMarker {
 					continue
 				}
 				if text, found := errorTextForToolUse(next, callID); found {

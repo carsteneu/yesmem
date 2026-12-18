@@ -407,7 +407,7 @@ func TestMaybePatchOpenCodeBaseURL(t *testing.T) {
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
 
-	modified, err := maybePatchOpenCodeBaseURL(path, active)
+	modified, err := maybePatchOpenCodeBaseURL(path, active, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestMaybePatchOpenCodeBaseURLSkipsExisting(t *testing.T) {
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
 
-	modified, err := maybePatchOpenCodeBaseURL(path, active)
+	modified, err := maybePatchOpenCodeBaseURL(path, active, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -61,6 +61,13 @@ func translateAnthropicToOpenAI(anthReq map[string]any) (map[string]any, error) 
 		if !ok {
 			continue
 		}
+		// Responses passthrough markers (reasoning/compaction/…) have no chat
+		// equivalent. The fork clone re-translates a Responses body through
+		// here; appending the raw marker map would send wire-family garbage
+		// to the fork endpoint, so markers are dropped on this wire.
+		if _, isMarker := m["_responses_passthrough"]; isMarker {
+			continue
+		}
 		role, _ := m["role"].(string)
 
 		switch role {

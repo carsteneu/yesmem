@@ -74,6 +74,31 @@ func (s *Server) runStubCycle(messages []any, req map[string]any, reqIdx, decayI
 	s.logger.Printf("[req %d] FLOOR: tokenFloor=%dk, overhead=%dk, estimateFactor=%.2f, contentBudget=%dk",
 		reqIdx, tokenFloor/1000, overhead/1000, s.estimateFactor(threadID), contentBudget/1000)
 
+	// Skills and rules are injected after the collapse and were not part of the
+	// walk, so they pushed the rendered request past tokenFloor. Reserve their
+	// cost here; the same blocks are reused below without another RPC.
+	var skillBlocks []skillBlock
+	var formattedRules string
+	if CalcCollapseCutoff(messages, s.cfg.KeepRecent, contentBudget, estimateFn) > 0 {
+		skillBlocks = s.buildSkillBlocksForThread(daemonProject(proj, projDir), threadID)
+		if isFeatureEnabled(&s.cfg, model, "rules_reminder") {
+			if rb := s.peekRulesAfterCollapse(threadID, daemonProject(proj, projDir)); rb != "" {
+				formattedRules = s.formatRulesReminder(rb, daemonProject(proj, projDir), false)
+			}
+		}
+		reserve := s.countMessageTokens(skillInjectionMessages(skillBlocks))
+		if formattedRules != "" {
+			reserve += s.countTokens("\n" + formattedRules)
+		}
+		if reserve > 0 {
+			contentBudget -= reserve
+			if contentBudget < minContentBudget {
+				contentBudget = minContentBudget
+			}
+			s.logger.Printf("[req %d] RESERVE: skills+rules=%dk, contentBudget=%dk", reqIdx, reserve/1000, contentBudget/1000)
+		}
+	}
+
 	// Calculate cutoff: walk from recent→old until budget exhausted.
 	// On the sawtooth path the decision is held per thread (YM-411): the budget
 	// moves with the measured estimate factor, and a boundary that walks
@@ -178,23 +203,15 @@ func (s *Server) runStubCycle(messages []any, req map[string]any, reqIdx, decayI
 					CreatedAt     string `json:"created_at"`
 					SessionID     string `json:"session_id"`
 				}
-				if json.Unmarshal(currentFlavorResult, &items) == nil {
+				if json.Unmarshal(currentFlavorResult, &items) == nil && len(items) > 0 {
+					// The session timeline supersedes the grouped summary; A–B–A is three phases.
+					archiveFlavors = archiveFlavors[:0]
 					for _, item := range items {
-						// Only add if not already present (dedup against get_session_flavors_since)
-						exists := false
-						for _, existing := range archiveFlavors {
-							if existing.Flavor == item.SessionFlavor && existing.SessionID == item.SessionID {
-								exists = true
-								break
-							}
-						}
-						if !exists {
-							archiveFlavors = append(archiveFlavors, ArchiveSessionFlavor{
-								Flavor:    item.SessionFlavor,
-								CreatedAt: item.CreatedAt,
-								SessionID: item.SessionID,
-							})
-						}
+						archiveFlavors = append(archiveFlavors, ArchiveSessionFlavor{
+							Flavor:    item.SessionFlavor,
+							CreatedAt: item.CreatedAt,
+							SessionID: item.SessionID,
+						})
 					}
 				}
 			}
@@ -226,28 +243,33 @@ func (s *Server) runStubCycle(messages []any, req map[string]any, reqIdx, decayI
 		}
 
 		// Sort merged timeline chronologically
-		sort.Slice(archiveFlavors, func(i, j int) bool {
+		sort.SliceStable(archiveFlavors, func(i, j int) bool {
 			return archiveFlavors[i].CreatedAt < archiveFlavors[j].CreatedAt
 		})
 	}
 
 	if cutoff > 0 {
 		beforeLen := len(finalMessages)
-		finalMessages = CollapseOldMessages(finalMessages, messages, cutoff, sessionStart, time.Now(), archiveLearnings, archiveFlavors, threadID)
+		finalMessages = CollapseOldMessagesBudgeted(finalMessages, messages, cutoff, sessionStart, time.Now(), archiveLearnings, archiveFlavors, estimateFn, contentBudget, threadID)
+		// Honest diagnosis on the real path: never treat cutoff>=0 as
+		// success. Whether the middle collapsed or the oversized entry
+		// was kept whole, the final measured payload decides.
+		if diag, over := DiagnoseCollapseHonesty(finalMessages, estimateFn, contentBudget); over {
+			s.logger.Printf("[req %d] ARCHIV-DIAGNOSE: kind=%s final=%d budget=%d entry=%d/%d — kept whole, no silent cut", reqIdx, diag.Kind, diag.FinalTokens, diag.Budget, diag.EntryTokens, diag.EntryEnd)
+		}
 		s.logger.Printf("[req %d] COLLAPSE: %d -> %d messages (learnings=%d flavors=%d proj=%s since=%s)", reqIdx, beforeLen, len(finalMessages), len(archiveLearnings), len(archiveFlavors), journalToken(proj), sessionStart.Format(time.RFC3339))
 
 		// Re-inject active skills after archive block (Option B)
-		skillBlocks := s.buildSkillBlocksForThread(daemonProject(proj, projDir), threadID)
 		if len(skillBlocks) > 0 {
 			finalMessages = injectSkillsAfterArchive(finalMessages, skillBlocks)
 			s.logger.Printf("%s[req %d] COLLAPSE: re-injected %d skill blocks after archive%s", colorBlue, reqIdx, len(skillBlocks), colorReset)
 		}
 
 		// Re-inject rules after collapse (counter reset, immediate injection)
-		model, _ := req["model"].(string)
-		if isFeatureEnabled(&s.cfg, model, "rules_reminder") {
+		if formattedRules != "" {
 			if rulesBlock := s.rulesInjectAfterCollapse(threadID, daemonProject(proj, projDir)); rulesBlock != "" {
-				finalMessages = injectAssociativeContext(finalMessages, s.formatRulesReminder(rulesBlock, daemonProject(proj, projDir), false), s.cfg.SawtoothEnabled)
+				// Keep the reminder with the last user message even when it contains only tool results.
+				finalMessages = injectAssociativeContext(finalMessages, formattedRules, true)
 				s.logger.Printf("%s[req %d] COLLAPSE: re-injected rules reminder%s", colorBlue, reqIdx, colorReset)
 			}
 		}

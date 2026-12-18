@@ -17,7 +17,10 @@ import (
 // ceiling, so the next capability is a consolidation question, not a budget one.
 // Raised 61000 → 61050 with spawn_agent's model_override (2026-12-10): the new
 // bool parameter costs ~50 chars of schema even with a terse description.
-const maxToolDefChars = 61050
+// Raised 61050 → 61150 with expand_context message_offset/message_limit
+// (2026-12-14, A1 #137242): two optional number parameters cost ~100 chars of
+// schema even with one-word descriptions. The tool COUNT budget is unchanged.
+const maxToolDefChars = 61150
 
 func TestToolDefinitionBudget(t *testing.T) {
 	srv := &Server{}

@@ -30,6 +30,84 @@ type briefingEntry struct {
 	loadedAt time.Time
 }
 
+// persistBriefingSnapshot writes a thread's briefing snapshot to proxy_state
+// so a proxy restart mid-session can restore the exact bytes instead of
+// regenerating a changed briefing. The guard lives HERE, at the write: only
+// a key that names a session may carry the snapshot. A derived thread id
+// (ThreadIsSession=false) is the same string for every session of that
+// client, so persisting under it would replay one session's briefing into
+// the next (#136960). Callers on the Anthropic path pass threadIsSession;
+// the parity path passes ctx.ThreadIsSession.
+func (s *Server) persistBriefingSnapshot(threadID string, isSession bool, e briefingEntry) {
+	if s.briefingPersistFunc == nil || !isSession || threadID == "" || e.text == "" {
+		return
+	}
+	data, err := json.Marshal(persistedBriefing{Project: e.project, Text: e.text, CodeMap: e.codeMap})
+	if err != nil {
+		return
+	}
+	s.briefingPersistFunc(briefingPersistKey(threadID), string(data))
+}
+
+// deletePersistedBriefing removes the snapshot so a later restart cannot
+// resurrect an invalidated or refreshed-away briefing.
+func (s *Server) deletePersistedBriefing(threadID string) {
+	if s.briefingPersistFunc == nil || threadID == "" {
+		return
+	}
+	s.briefingPersistFunc(briefingPersistKey(threadID), "")
+}
+
+// restoreBriefingFromStore reads a persisted snapshot back into the RAM
+// cache. It refuses a snapshot whose project differs from the requested one
+// (the thread switched CWD while the proxy was down) and leaves the cache
+// untouched then, so the caller falls through to a fresh daemon load.
+func (s *Server) restoreBriefingFromStore(threadID, project string) bool {
+	if s.briefingLoadFunc == nil || threadID == "" || project == "" {
+		return false
+	}
+	raw, ok := s.briefingLoadFunc(briefingPersistKey(threadID))
+	if !ok || raw == "" {
+		return false
+	}
+	var snap persistedBriefing
+	if json.Unmarshal([]byte(raw), &snap) != nil || snap.Project != project {
+		return false
+	}
+	if snap.Text == "" && snap.CodeMap == "" {
+		// An empty snapshot is a failed load that was persisted before the
+		// guard existed (or by a foreign writer): treat it as a miss so the
+		// caller retries the daemon load instead of caching the empty entry
+		// as a fresh hit and starving the retry.
+		return false
+	}
+	s.briefingMu.Lock()
+	if s.briefingCache == nil {
+		s.briefingCache = make(map[string]briefingEntry)
+	}
+	s.briefingCache[threadID] = briefingEntry{
+		project:  snap.Project,
+		text:     snap.Text,
+		codeMap:  snap.CodeMap,
+		loadedAt: time.Now(),
+	}
+	s.briefingMu.Unlock()
+	return true
+}
+
+// persistedBriefing is the proxy_state shape of a briefing snapshot.
+type persistedBriefing struct {
+	Project string `json:"project"`
+	Text    string `json:"text"`
+	CodeMap string `json:"code_map"`
+}
+
+// briefingPersistKey namespaces briefing snapshots inside proxy_state,
+// mirroring the "timestamps:<threadID>" prefix of the TimestampStore.
+func briefingPersistKey(threadID string) string {
+	return "briefing:" + threadID
+}
+
 // getCachedBriefing returns the cached briefing + code map for a given thread.
 // A miss (ok=false) happens when:
 //   - the thread has no entry yet,
@@ -75,7 +153,6 @@ func (s *Server) setCachedBriefing(threadID, project, text, codeMap string) {
 		return
 	}
 	s.briefingMu.Lock()
-	defer s.briefingMu.Unlock()
 	if s.briefingCache == nil {
 		s.briefingCache = make(map[string]briefingEntry)
 	}
@@ -86,9 +163,16 @@ func (s *Server) setCachedBriefing(threadID, project, text, codeMap string) {
 		loadedAt: time.Now(),
 	}
 	if prev, exists := s.briefingCache[threadID]; exists && prev.project == project && !prev.isEmpty() && next.isEmpty() {
+		s.briefingMu.Unlock()
 		return
 	}
 	s.briefingCache[threadID] = next
+	s.briefingMu.Unlock()
+	// No persistence here: setCachedBriefing has no session verdict (the
+	// Anthropic path derives threadIsSession in handleMessages, the parity
+	// path carries ctx.ThreadIsSession). The call sites that know the verdict
+	// persist via persistBriefingSnapshot — see injectBriefingTurn and
+	// runOpenAIParityPipeline.
 }
 
 // invalidateBriefingForThread drops the cached briefing+codemap for one thread
@@ -99,8 +183,11 @@ func (s *Server) invalidateBriefingForThread(threadID string) {
 		return
 	}
 	s.briefingMu.Lock()
-	defer s.briefingMu.Unlock()
 	delete(s.briefingCache, threadID)
+	s.briefingMu.Unlock()
+	// The persisted snapshot goes with the RAM entry: a restart must not
+	// resurrect a briefing the sawtooth cycle just invalidated.
+	s.deletePersistedBriefing(threadID)
 }
 
 // composeBriefingText returns the base briefing text with the rendered narrative
@@ -193,9 +280,12 @@ func (s *Server) loadBriefingData(project, projectDir, threadID string) briefing
 // sawtooth stub-cycles via invalidateThreadCaches: when thread X refreezes
 // we reload its briefing+codemap so the next request rebuilds its cached
 // prefix from scratch. Other threads sharing this project are untouched.
-func (s *Server) refreshBriefing(threadID, project, projectDir string) {
+// The refreshed snapshot is persisted for session keys so a restart restores
+// the post-refresh bytes; a failed (empty) reload keeps the old snapshot.
+func (s *Server) refreshBriefing(threadID, project, projectDir string, isSession bool) {
 	if data := s.loadBriefingData(project, projectDir, threadID); data.Text != "" {
 		s.setCachedBriefing(threadID, project, data.Text, data.CodeMap)
+		s.persistBriefingSnapshot(threadID, isSession, briefingEntry{project: project, text: data.Text, codeMap: data.CodeMap})
 		s.logger.Printf("[briefing] refreshed during stub-cycle: tid=%s %db text + %db codemap", journalToken(threadID), len(data.Text), len(data.CodeMap))
 	}
 }
@@ -209,7 +299,11 @@ type recentLearningItem struct {
 // injectBriefingTurn prepends the briefing as a user/assistant turn pair at the
 // beginning of the messages array. Returns true if injection happened.
 // The turns are static per session → stable prefix → cacheable.
-func (s *Server) injectBriefingTurn(req map[string]any, reqIdx int, proj, threadID string) bool {
+// isSession is the caller's verdict (threadIsSession from anthropicThread or
+// ctx.ThreadIsSession on the parity path): only a session key may persist its
+// snapshot. A bare Claude session id carries no prefix, so the verdict must
+// never be guessed from the string shape.
+func (s *Server) injectBriefingTurn(req map[string]any, reqIdx int, proj, threadID string, isSession bool) bool {
 	text, _, ok := s.getCachedBriefing(threadID, proj)
 
 	// Lazy-init: load briefing + code map on first request for this thread, or
@@ -217,9 +311,20 @@ func (s *Server) injectBriefingTurn(req map[string]any, reqIdx int, proj, thread
 	// Per-thread scoping prevents sawtooth refreezes on one thread from
 	// invalidating another thread's cached message prefix.
 	if !ok && proj != "" && threadID != "" {
-		data := s.loadBriefingData(proj, extractWorkingDirectory(req), threadID)
-		s.setCachedBriefing(threadID, proj, data.Text, data.CodeMap)
-		text = data.Text
+		if isSession {
+			// Proxy restart mid-session: restore the persisted snapshot so
+			// the bytes stay identical instead of regenerating a changed
+			// briefing.
+			s.restoreBriefingFromStore(threadID, proj)
+			text, _, ok = s.getCachedBriefing(threadID, proj)
+		}
+		if !ok {
+			data := s.loadBriefingData(proj, extractWorkingDirectory(req), threadID)
+			s.setCachedBriefing(threadID, proj, data.Text, data.CodeMap)
+			// Persist the snapshot for restart stability — session keys only.
+			s.persistBriefingSnapshot(threadID, isSession, briefingEntry{project: proj, text: data.Text, codeMap: data.CodeMap})
+			text = data.Text
+		}
 	}
 
 	if text == "" {

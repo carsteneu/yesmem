@@ -5,6 +5,7 @@ package proxy
 // overwrite.
 
 import (
+	"net/http/httptest"
 	"testing"
 
 	"github.com/carsteneu/yesmem/internal/config"
@@ -17,10 +18,10 @@ func TestResolveGeminiTarget_RefusesSelfLoop(t *testing.T) {
 			ProviderTargets: map[string]string{"google": "http://127.0.0.1:9099/v1beta"},
 		},
 	}
-	if got := s.resolveGeminiTarget("gemini-3.8-flash"); got == "http://127.0.0.1:9099/v1beta" {
+	if got := s.resolveGeminiTarget("gemini-3.8-flash", nil); got == "http://127.0.0.1:9099/v1beta" {
 		t.Fatalf("target points back at the proxy (%s) — a request would re-enter the pipeline until the sockets run out", got)
 	}
-	if got := s.resolveGeminiTarget("gemini-3.8-flash"); got != defaultGeminiTarget {
+	if got := s.resolveGeminiTarget("gemini-3.8-flash", nil); got != defaultGeminiTarget {
 		t.Errorf("target = %q, want the Google default %q", got, defaultGeminiTarget)
 	}
 }
@@ -32,8 +33,102 @@ func TestResolveGeminiTarget_KeepsExternalTarget(t *testing.T) {
 			ProviderTargets: map[string]string{"google": "https://gemini-gateway.internal/v1beta"},
 		},
 	}
-	if got := s.resolveGeminiTarget("gemini-3.8-flash"); got != "https://gemini-gateway.internal/v1beta" {
+	if got := s.resolveGeminiTarget("gemini-3.8-flash", nil); got != "https://gemini-gateway.internal/v1beta" {
 		t.Errorf("target = %q, want the configured one", got)
+	}
+}
+
+// The google-ai-plan OAuth provider is a separate provider id carrying the
+// same models; an explicit provider_targets entry under that id must win the
+// same way "google" does, and a self-referential one must be refused the
+// same way.
+func TestResolveGeminiTarget_GoogleAIPlanKey(t *testing.T) {
+	s := &Server{
+		cfg: Config{
+			ListenAddr:      ":9099",
+			ProviderTargets: map[string]string{"google-ai-plan": "https://aiplan-gateway.internal/v1beta"},
+		},
+	}
+	if got := s.resolveGeminiTarget("gemini-4-carbon", nil); got != "https://aiplan-gateway.internal/v1beta" {
+		t.Errorf("target = %q, want the google-ai-plan configured one", got)
+	}
+
+	self := &Server{
+		cfg: Config{
+			ListenAddr:      ":9099",
+			ProviderTargets: map[string]string{"google-ai-plan": "http://127.0.0.1:9099/v1beta"},
+		},
+	}
+	if got := self.resolveGeminiTarget("gemini-4-carbon", nil); got != defaultGeminiTarget {
+		t.Errorf("self target = %q, want the Google default %q", got, defaultGeminiTarget)
+	}
+}
+
+// The same model names exist under "google" (API key) and "google-ai-plan"
+// (OAuth Bearer). Target resolution must key off the caller's credential
+// scheme, not model matching, so an OAuth caller is not sent through the
+// API-key gateway and vice versa.
+func TestResolveGeminiTarget_PicksKeyByCredentialScheme(t *testing.T) {
+	s := &Server{
+		cfg: Config{
+			ListenAddr: ":9099",
+			ProviderTargets: map[string]string{
+				"google":         "https://google-gateway.internal/v1beta",
+				"google-ai-plan": "https://aiplan-gateway.internal/v1beta",
+			},
+		},
+	}
+	oauth := httptest.NewRequest("POST", "/v1beta/interactions:createPerUserQuota", nil)
+	oauth.Header.Set("Authorization", "Bearer oauth-token")
+	if got := s.resolveGeminiTarget("gemini-4-carbon", oauth); got != "https://aiplan-gateway.internal/v1beta" {
+		t.Errorf("Bearer request target = %q, want the google-ai-plan gateway", got)
+	}
+	apiKey := httptest.NewRequest("POST", "/v1beta/interactions", nil)
+	apiKey.Header.Set("x-goog-api-key", "AQ.key")
+	if got := s.resolveGeminiTarget("gemini-3.8-flash", apiKey); got != "https://google-gateway.internal/v1beta" {
+		t.Errorf("API-key request target = %q, want the google gateway", got)
+	}
+	// No credential header at all: the google entry keeps its precedence.
+	anon := httptest.NewRequest("POST", "/v1beta/interactions", nil)
+	if got := s.resolveGeminiTarget("gemini-3.8-flash", anon); got != "https://google-gateway.internal/v1beta" {
+		t.Errorf("headerless request target = %q, want the google gateway", got)
+	}
+	// The scheme token is case-insensitive (RFC 9110) and may be separated
+	// by any whitespace; a bare scheme without credentials is no OAuth wire.
+	lower := httptest.NewRequest("POST", "/v1beta/interactions", nil)
+	lower.Header.Set("Authorization", "bearer oauth-token")
+	if got := s.resolveGeminiTarget("gemini-4-carbon", lower); got != "https://aiplan-gateway.internal/v1beta" {
+		t.Errorf("lowercase bearer target = %q, want the google-ai-plan gateway", got)
+	}
+	tab := httptest.NewRequest("POST", "/v1beta/interactions", nil)
+	tab.Header.Set("Authorization", "Bearer\toauth-token")
+	if got := s.resolveGeminiTarget("gemini-4-carbon", tab); got != "https://aiplan-gateway.internal/v1beta" {
+		t.Errorf("tab-separated bearer target = %q, want the google-ai-plan gateway", got)
+	}
+	bare := httptest.NewRequest("POST", "/v1beta/interactions", nil)
+	bare.Header.Set("Authorization", "Bearer ")
+	if got := s.resolveGeminiTarget("gemini-3.8-flash", bare); got != "https://google-gateway.internal/v1beta" {
+		t.Errorf("credential-less bearer target = %q, want the google gateway", got)
+	}
+}
+
+// A gateway mounted under a non-version path prefix must keep the request's
+// version segment; forwardWithRoute strips "/v1beta" from the request URI
+// whenever the target carries a path, so the target has to carry it.
+func TestResolveGeminiTarget_NormalizesBarePrefixTarget(t *testing.T) {
+	s := &Server{
+		cfg: Config{
+			ListenAddr:      ":9099",
+			ProviderTargets: map[string]string{"google": "https://gw.internal/api"},
+		},
+	}
+	r := httptest.NewRequest("POST", "/v1beta/interactions:createPerUserQuota", nil)
+	if got := s.resolveGeminiTarget("gemini-4-carbon", r); got != "https://gw.internal/api/v1beta" {
+		t.Errorf("target = %q, want the version segment appended", got)
+	}
+	r1 := httptest.NewRequest("POST", "/v1/interactions", nil)
+	if got := s.resolveGeminiTarget("gemini-4-carbon", r1); got != "https://gw.internal/api/v1" {
+		t.Errorf("target = %q, want the /v1 version segment appended", got)
 	}
 }
 

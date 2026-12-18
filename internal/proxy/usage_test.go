@@ -290,3 +290,115 @@ func TestUsageLogLine_DeepSeekCache(t *testing.T) {
 		t.Errorf("log line missing hit rate: %q", line)
 	}
 }
+
+// OpenAI Chat Completions reports the cache share as a subset of prompt_tokens:
+// usage.prompt_tokens_details.cached_tokens (and cache_write_tokens). The
+// tracker must fold it in so prompt_tokens stays the total (no double count).
+func TestParseOpenAIUsage_PromptTokensDetailsCached(t *testing.T) {
+	data := []byte(`{"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":600}}}`)
+	u := &UsageTracker{}
+	var p chatCompletionsParser
+	p.ParseUsage(u, data)
+
+	if u.CacheReadInputTokens != 600 {
+		t.Errorf("cache_read = %d, want 600", u.CacheReadInputTokens)
+	}
+	if u.InputTokens != 400 {
+		t.Errorf("uncached input = %d, want 400 (prompt_tokens - cached)", u.InputTokens)
+	}
+	if u.TotalInputTokens() != 1000 {
+		t.Errorf("total input = %d, want 1000 (prompt_tokens, not doubled)", u.TotalInputTokens())
+	}
+	if rate := u.CacheHitRate(); rate < 59.9 || rate > 60.1 {
+		t.Errorf("hit rate = %.1f%%, want 60.0%%", rate)
+	}
+	if u.OutputTokens != 50 {
+		t.Errorf("output = %d, want 50", u.OutputTokens)
+	}
+	if !u.Complete {
+		t.Error("expected Complete=true")
+	}
+	line := u.LogLine(1, 0, 0, "t")
+	if !strings.Contains(line, "in=1000") || !strings.Contains(line, "600 hit") || !strings.Contains(line, "400 miss") || !strings.Contains(line, "60.0% hit") {
+		t.Errorf("log line = %q, want in=1000 with 600 hit / 400 miss / 60.0%% hit", line)
+	}
+}
+
+func TestParseOpenAIUsage_PromptTokensDetailsCacheWrite(t *testing.T) {
+	data := []byte(`{"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":600,"cache_write_tokens":200}}}`)
+	u := &UsageTracker{}
+	var p chatCompletionsParser
+	p.ParseUsage(u, data)
+
+	if u.CacheReadInputTokens != 600 || u.CacheCreationInputTokens != 200 {
+		t.Errorf("cache read/write = %d/%d, want 600/200", u.CacheReadInputTokens, u.CacheCreationInputTokens)
+	}
+	if u.InputTokens != 200 {
+		t.Errorf("uncached input = %d, want 200 (1000 - 600 - 200)", u.InputTokens)
+	}
+	if u.TotalInputTokens() != 1000 {
+		t.Errorf("total input = %d, want 1000", u.TotalInputTokens())
+	}
+}
+
+// OpenAI Responses SSE: response.completed carries usage.input_tokens which
+// includes input_tokens_details.cached_tokens (and cache_write_tokens).
+// The parser must fold the shares out of InputTokens so TotalInputTokens stays
+// the API's input_tokens instead of double-counting the cached part.
+func TestParseResponsesUsage_CachedTokens(t *testing.T) {
+	data := []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100,"input_tokens_details":{"cached_tokens":600}}}}`)
+	u := &UsageTracker{}
+	var p responsesParser
+	p.ParseUsage(u, data)
+
+	if u.CacheReadInputTokens != 600 {
+		t.Errorf("cache_read = %d, want 600", u.CacheReadInputTokens)
+	}
+	if u.InputTokens != 400 {
+		t.Errorf("uncached input = %d, want 400 (input_tokens - cached)", u.InputTokens)
+	}
+	if u.TotalInputTokens() != 1000 {
+		t.Errorf("total input = %d, want 1000 (not doubled)", u.TotalInputTokens())
+	}
+	if rate := u.CacheHitRate(); rate < 59.9 || rate > 60.1 {
+		t.Errorf("hit rate = %.1f%%, want 60.0%%", rate)
+	}
+	if u.OutputTokens != 100 || !u.Complete {
+		t.Errorf("output=%d complete=%v, want 100/true", u.OutputTokens, u.Complete)
+	}
+	line := u.LogLine(1, 0, 0, "t")
+	if !strings.Contains(line, "in=1000") || !strings.Contains(line, "600 hit") || !strings.Contains(line, "400 miss") || !strings.Contains(line, "60.0% hit") {
+		t.Errorf("log line = %q, want in=1000 600 hit 400 miss 60.0%% hit", line)
+	}
+}
+
+func TestParseResponsesUsage_CacheWriteTokens(t *testing.T) {
+	data := []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":10,"input_tokens_details":{"cached_tokens":600,"cache_write_tokens":100}}}}`)
+	u := &UsageTracker{}
+	var p responsesParser
+	p.ParseUsage(u, data)
+
+	if u.CacheReadInputTokens != 600 || u.CacheCreationInputTokens != 100 {
+		t.Errorf("cache read/write = %d/%d, want 600/100", u.CacheReadInputTokens, u.CacheCreationInputTokens)
+	}
+	if u.InputTokens != 300 {
+		t.Errorf("uncached input = %d, want 300 (1000 - 600 - 100)", u.InputTokens)
+	}
+	if u.TotalInputTokens() != 1000 {
+		t.Errorf("total input = %d, want 1000", u.TotalInputTokens())
+	}
+}
+
+func TestParseResponsesUsage_NoDetails(t *testing.T) {
+	data := []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":100}}}`)
+	u := &UsageTracker{}
+	var p responsesParser
+	p.ParseUsage(u, data)
+
+	if u.InputTokens != 1000 || u.CacheReadInputTokens != 0 || u.CacheCreationInputTokens != 0 {
+		t.Errorf("input=%d read=%d write=%d, want 1000/0/0", u.InputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens)
+	}
+	if u.TotalInputTokens() != 1000 {
+		t.Errorf("total input = %d, want 1000", u.TotalInputTokens())
+	}
+}

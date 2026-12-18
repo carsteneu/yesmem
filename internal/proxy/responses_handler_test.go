@@ -7,8 +7,98 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/carsteneu/yesmem/internal/config"
 )
+
+func TestResponsesHandler_AssociativeContextWithoutTimestamps(t *testing.T) {
+	url, forwarded := recordingUpstream(t)
+	s := los26aHandlerServer(t, url)
+	s.cfg.OpenAITargetURL = url
+	s.cfg.FeatureDefaults = &config.FeatureGates{AssocContext: true}
+	los33GateDaemon(t, s)
+
+	send := func(session, input string) string {
+		t.Helper()
+		body := `{"model":"gpt-5.4","input":` + input + `}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		req.Header.Set("x-opencode-session", session)
+		w := httptest.NewRecorder()
+		s.handleResponses(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", w.Code, w.Body)
+		}
+		var upstream struct {
+			Input []struct{ Content string }
+		}
+		if err := json.Unmarshal([]byte(forwarded()), &upstream); err != nil || len(upstream.Input) == 0 {
+			t.Fatalf("invalid upstream input: %s", forwarded())
+		}
+		return upstream.Input[0].Content
+	}
+
+	const session = "ses_assoc"
+	first := `{"role":"user","content":"` + strings.Repeat("context ", 30) + `check the prompt profile routing"}`
+	initial := `[` + first + `]`
+	followUp := `[` + first + `,{"role":"assistant","content":"done"},{"role":"user","content":"ok"}]`
+	got := send(session, initial)
+	if strings.Count(got, "LOS33-ASSOC") != 1 || !strings.HasPrefix(got, "[assoc-context] ") || !strings.HasSuffix(got, "check the prompt profile routing") {
+		t.Errorf("want one associative hit without timestamps before the original query: %q", got)
+	}
+
+	if replay := send(session, followUp); replay != got || strings.Count(forwarded(), "LOS33-ASSOC") != 1 {
+		t.Errorf("expected one unchanged association on replay: %s", forwarded())
+	}
+	if other := send("ses_other", followUp); strings.Contains(other, "LOS33-ASSOC") {
+		t.Errorf("another session received the original hit: %q", other)
+	}
+	if edited := send(session, strings.Replace(followUp, "routing", "settings", 1)); strings.Contains(edited, "LOS33-ASSOC") {
+		t.Errorf("edited history received a stale hit: %q", edited)
+	}
+
+	original := send("ses_retry", initial)
+	if retry := send("ses_retry", initial); retry != original || !strings.Contains(retry, "LOS33-ASSOC") {
+		t.Errorf("identical retry lost the original hit: %q", retry)
+	}
+	if replay := send("ses_retry", followUp); replay != original {
+		t.Errorf("retry changed the stored hit: %q", replay)
+	}
+	annotated, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if echoed := send(session, `[{"role":"user","content":`+string(annotated)+`}]`); echoed != got {
+		t.Errorf("already annotated message changed: %q", echoed)
+	}
+	if replay := send(session, followUp); replay != got {
+		t.Errorf("echoed message changed the stored hit: %q", replay)
+	}
+	send("ses_edit", initial)
+	if edited := send("ses_edit", strings.Replace(initial, "routing", "settings", 1)); strings.Contains(edited, "LOS33-ASSOC") {
+		t.Errorf("edited query received a stale hit: %q", edited)
+	}
+
+	s.channelLoader = func(string, string) dialogResult { return dialogResult{Extra: "CHANNEL-NOTICE"} }
+	mixed := send("ses_mixed", initial)
+	s.channelLoader = nil
+	if !strings.Contains(mixed, "CHANNEL-NOTICE") || !strings.Contains(mixed, "LOS33-ASSOC") || strings.Contains(mixed, "[msg:") {
+		t.Errorf("expected both hints without timestamps: %q", mixed)
+	}
+	if retry := send("ses_mixed", initial); retry != mixed {
+		t.Errorf("combined hints changed on retry: %q", retry)
+	}
+	if replay := send("ses_mixed", followUp); replay != mixed {
+		t.Errorf("combined hints changed on replay: %q", replay)
+	}
+
+	s.cfg.FeatureDefaults.AssocContext = false
+	send(session, followUp)
+	if strings.Contains(forwarded(), "LOS33-ASSOC") {
+		t.Errorf("disabled associative context reached upstream: %s", forwarded())
+	}
+}
 
 func TestResponsesHandler_NonStreaming(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -84,9 +84,18 @@ type OpenAIChoice struct {
 }
 
 type OpenAIUsage struct {
-	PromptTokens          int `json:"prompt_tokens"`
-	CompletionTokens      int `json:"completion_tokens"`
-	TotalTokens           int `json:"total_tokens"`
-	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
+	PromptTokens          int                 `json:"prompt_tokens"`
+	CompletionTokens      int                 `json:"completion_tokens"`
+	TotalTokens           int                 `json:"total_tokens"`
+	PromptCacheHitTokens  int                 `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens int                 `json:"prompt_cache_miss_tokens"`
+	PromptTokensDetails   *OpenAIUsageDetails `json:"prompt_tokens_details,omitempty"`
+}
+
+// OpenAIUsageDetails is the cache breakdown OpenAI puts inside prompt_tokens:
+// cached_tokens is a subset of prompt_tokens, cache_write_tokens the written
+// share (GPT-5.6+ prompt caching).
+type OpenAIUsageDetails struct {
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }

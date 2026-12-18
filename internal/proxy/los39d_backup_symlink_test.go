@@ -37,7 +37,7 @@ func TestLos39dMaybePatchReplacesSymlinkedBackupPath(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	if patched, patchErr := maybePatchOpenCodeBaseURL(path, active); patchErr != nil || patched != 1 {
+	if patched, patchErr := maybePatchOpenCodeBaseURL(path, active, nil); patchErr != nil || patched != 1 {
 		t.Fatalf("patched=%d err=%v, want the patch to run and replace the link", patched, patchErr)
 	}
 
@@ -90,7 +90,7 @@ func TestLos39dMaybePatchRejectsDirectoryAtBackupPath(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	patched, err := maybePatchOpenCodeBaseURL(path, active)
+	patched, err := maybePatchOpenCodeBaseURL(path, active, nil)
 	if err == nil || !strings.Contains(err.Error(), "is a directory") {
 		t.Fatalf("patched=%d err=%v, want the directory refusal", patched, err)
 	}

@@ -80,6 +80,7 @@ func (s *Server) pruneThreadStateMaps() {
 
 	s.responseTsMu.Lock()
 	pruneThreadKeyed(s.responseTimes, maxThreadStates)
+	pruneThreadKeyed(s.lastRawCounts, maxThreadStates)
 	s.responseTsMu.Unlock()
 
 	s.thinkMu.Lock()
@@ -122,6 +123,10 @@ func (s *Server) pruneThreadStateMaps() {
 	if s.cacheStatusWriter != nil {
 		s.cacheStatusWriter.pruneThreads(maxThreadStates)
 	}
+	s.briefingMu.Lock()
+	pruneThreadKeyed(s.briefingCache, maxThreadStates)
+	s.briefingMu.Unlock()
+
 	if s.eagerStubMemory != nil {
 		s.eagerStubMemory.pruneThreads(maxThreadStates)
 	}

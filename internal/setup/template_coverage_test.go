@@ -6,7 +6,49 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
+
+// TestGeneratedConfigHasNoDuplicateKeys walks every mapping in the generated
+// config template and asserts each key appears at most once per mapping.
+// Unmarshalling into yaml.Node ignores duplicate keys, so a duplicated key
+// in the template is invisible to a plain Node parse; a typed unmarshal
+// rejects it and config.Load falls back to defaults wholesale, discarding
+// every operator setting. The walk catches the duplicate at the source.
+func TestGeneratedConfigHasNoDuplicateKeys(t *testing.T) {
+	cfg := generateConfig("sonnet", true, "sk-ant", "", "", "cli", "ghostty", "opus-4-7", "opus-4-7", "sonnet")
+
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(cfg), &root); err != nil {
+		t.Fatalf("generated config does not parse: %v", err)
+	}
+
+	var walk func(n *yaml.Node, path string)
+	walk = func(n *yaml.Node, path string) {
+		switch n.Kind {
+		case yaml.DocumentNode:
+			for _, c := range n.Content {
+				walk(c, path)
+			}
+		case yaml.MappingNode:
+			seen := map[string]bool{}
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				key := n.Content[i].Value
+				if seen[key] {
+					t.Errorf("duplicate key %q in mapping %s (line %d)", key, path, n.Content[i].Line)
+				}
+				seen[key] = true
+				walk(n.Content[i+1], path+"."+key)
+			}
+		case yaml.SequenceNode:
+			for _, c := range n.Content {
+				walk(c, path)
+			}
+		}
+	}
+	walk(&root, "$")
+}
 
 // TestAllLiveConfigKeysPresent verifies that every top-level key present in
 // the user's live config.yaml has a matching entry (active OR commented) in

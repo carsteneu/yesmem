@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/carsteneu/yesmem/internal/briefing"
 	"github.com/carsteneu/yesmem/internal/config"
@@ -117,6 +118,27 @@ func (h *Handler) handleExpandContext(params map[string]any) Response {
 	}
 	query, _ := params["query"].(string)
 	msgRange, _ := params["message_range"].(string)
+	// Optional intra-message continuation (additive, bounded): only with an
+	// exact single-sequence range. Absent => unchanged default behaviour.
+	// Non-numeric types are rejected, never silently ignored.
+	hasOffset := false
+	hasLimit := false
+	msgOffset, msgLimit := 0, 0
+	if v, present := params["message_offset"]; present {
+		f, ok := v.(float64)
+		if !ok || f < 0 || f > 1<<31-1 {
+			return errorResponse("message_offset must be a number in [0, 2^31)")
+		}
+		msgOffset, hasOffset = int(f), true
+	}
+	if v, present := params["message_limit"]; present {
+		f, ok := v.(float64)
+		if !ok || f < 0 || f > 1<<31-1 {
+			return errorResponse("message_limit must be a number in [0, 2^31)")
+		}
+		msgLimit, hasLimit = int(f), true
+	}
+	const maxContinuationBytes = 20000
 
 	if query == "" && msgRange == "" {
 		return errorResponse("query or message_range required")
@@ -135,6 +157,88 @@ func (h *Handler) handleExpandContext(params map[string]any) Response {
 			return errorResponse(fmt.Sprintf("expand range: %v", err))
 		}
 		if len(msgs) > 0 {
+			// Explicit bounded continuation inside exactly one message.
+			if hasOffset || hasLimit {
+				if from != to {
+					return errorResponse("message_offset/message_limit require a single-sequence message_range (e.g. '42-42')")
+				}
+				if msgOffset < 0 || msgLimit < 0 {
+					return errorResponse("message_offset and message_limit must be >= 0")
+				}
+				if !hasLimit || msgLimit == 0 {
+					msgLimit = 5000
+				}
+				if msgLimit > maxContinuationBytes {
+					msgLimit = maxContinuationBytes
+				}
+				m := msgs[0]
+				body := m.Content
+				if len(m.ContentBlob) > 0 {
+					body = string(m.ContentBlob)
+				}
+				total := len(body)
+				start := msgOffset
+				if start > total {
+					start = total
+				}
+				// Align start DOWN to a rune boundary inside the window
+				// (never validate the whole prefix: an invalid byte earlier
+				// in the body must not collapse start==end and stall the
+				// caller following next_offset forever).
+				for start > 0 && start < total && !utf8RuneBoundary(body, start) {
+					start--
+				}
+				// Overflow-safe end: never compute start+msgLimit unchecked.
+				end := total
+				if msgLimit <= total-start {
+					end = start + msgLimit
+				}
+				for end > start && !utf8RuneBoundary(body, end) {
+					end--
+				}
+				// Progress guarantee: if alignment collapsed the window
+				// (invalid bytes at the boundary), advance one rune so a
+				// caller following next_offset always terminates.
+				if end == start && start < total {
+					_, size := utf8.DecodeRuneInString(body[start:])
+					if size <= 0 {
+						size = 1
+					}
+					end = start + size
+					if end > total {
+						end = total
+					}
+				}
+				window := ""
+				if end > start {
+					window = body[start:end]
+				}
+				var next *int
+				if end < total {
+					v := end
+					next = &v
+				}
+				cont := map[string]any{
+					"content":        window,
+					"total_bytes":    total,
+					"returned_bytes": len(window),
+					"next_offset":    next,
+				}
+				// continuation rides inside the single block (additive, as
+				// reported to the orchestrator).
+				block := map[string]any{
+					"thread_id":    threadID,
+					"start_idx":    from,
+					"end_idx":      to,
+					"content":      window,
+					"continuation": cont,
+				}
+				resp := map[string]any{
+					"message": fmt.Sprintf("message %d window [%d:%d] of %d bytes", from, start, end, total),
+					"blocks":  []map[string]any{block},
+				}
+				return jsonResponse(resp)
+			}
 			content := formatMessageRange(msgs, threadID, from, to)
 			blocks := []*storage.CompactedBlock{{
 				ThreadID: threadID,
@@ -143,6 +247,9 @@ func (h *Handler) handleExpandContext(params map[string]any) Response {
 				Content:  content,
 			}}
 			return jsonResponse(map[string]any{"message": fmt.Sprintf("%d messages in range %d-%d", len(msgs), from, to), "blocks": blocks})
+		}
+		if hasOffset || hasLimit {
+			return errorResponse("message_offset/message_limit require a stored message in messages.db; no row for this range (continuation not applied)")
 		}
 
 		// Fallback: read frozen stubs from proxy_state (sawtooth-persisted markers)
@@ -190,6 +297,9 @@ func (h *Handler) handleExpandContext(params map[string]any) Response {
 
 	// Mode 2: Query-based search across archived messages
 	if query != "" {
+		if hasOffset || hasLimit {
+			return errorResponse("message_offset/message_limit apply only to an explicit single-sequence message_range, not to query search")
+		}
 		result := h.handleDeepSearch(map[string]any{"query": query, "limit": float64(5)})
 		return result
 	}
@@ -237,6 +347,7 @@ var proxyStateThreadPrefixes = []string{
 	"session_model:",
 	"session_override:",
 	"source_agent:",
+	"briefing:",
 }
 
 // sessionOverrideStateKey prefixes the per-session token threshold slot. The proxy
@@ -1262,7 +1373,11 @@ func messageTexts(m map[string]any) []string {
 
 // formatMessageRange converts messages into a readable text block.
 // Includes role, type, tool name, and timestamp for each message.
-// Content is truncated at 5000 chars per message.
+// Content is truncated at 5000 bytes per message (UTF-8-safe: a rune
+// straddling the cut is dropped whole). The blob is used only when content
+// is empty; a truncated body stays truncated here — the rest of the same
+// message is reachable only via the explicit offset/limit continuation in
+// handleExpandContext, never by widening this default.
 func formatMessageRange(msgs []models.Message, threadID string, from, to int) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[Messages %d-%d (%d msgs) for %s]\n", from, to, len(msgs), threadID)
@@ -1271,12 +1386,12 @@ func formatMessageRange(msgs []models.Message, threadID string, from, to int) st
 		ts := m.Sequence
 		content := m.Content
 		if len(content) > 5000 {
-			content = content[:5000] + "..."
+			content = previewString(content, 5000) + "..."
 		}
 		if content == "" && len(m.ContentBlob) > 0 {
 			content = string(m.ContentBlob)
 			if len(content) > 5000 {
-				content = content[:5000] + "..."
+				content = previewString(content, 5000) + "..."
 			}
 		}
 
@@ -1288,4 +1403,28 @@ func formatMessageRange(msgs []models.Message, threadID string, from, to int) st
 			m.Role, typeStr, ts, m.Timestamp.Format("15:04:05"), content)
 	}
 	return sb.String()
+}
+
+// previewString returns the longest valid-UTF-8 prefix of s with at most
+// limit bytes.
+func previewString(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	n := limit
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// utf8RuneBoundary reports whether byte offset i in s is a rune boundary
+// (start of a rune or end of string). Window-local: only inspects bytes
+// around i, never the whole prefix, so invalid bytes earlier in the body
+// cannot stall continuation progress.
+func utf8RuneBoundary(s string, i int) bool {
+	if i <= 0 || i >= len(s) {
+		return true
+	}
+	return utf8.RuneStart(s[i])
 }

@@ -92,7 +92,7 @@ func TestPatchOpenCodeBaseURLs_SkipsUnusableBlock(t *testing.T) {
   }
 }`)
 
-	out, patched, err := patchOpenCodeBaseURLs(doc, []string{"broken", "deepseek"})
+	out, patched, err := patchOpenCodeBaseURLs(doc, map[string]string{"broken": proxyBaseURLV1, "deepseek": proxyBaseURLV1})
 	if err != nil {
 		t.Fatalf("patch: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestPatchOpenCodeBaseURLs_SkipsUnusableBlock(t *testing.T) {
 func TestPatchOpenCodeBaseURLs_RejectsDuplicateProviderKey(t *testing.T) {
 	doc := []byte(`{"provider":{"deepseek":{}},"provider":{"other":{"apiKey":"k"}}}`)
 
-	out, patched, err := patchOpenCodeBaseURLs(doc, []string{"deepseek"})
+	out, patched, err := patchOpenCodeBaseURLs(doc, map[string]string{"deepseek": proxyBaseURLV1})
 	if err == nil {
 		t.Fatalf("expected an error for a duplicated provider key, got patched=%d out=%s", patched, out)
 	}
@@ -128,7 +128,7 @@ func TestPatchOpenCodeBaseURLs_RejectsDuplicateProviderKey(t *testing.T) {
 func TestPatchOpenCodeBaseURLs_RejectsDuplicateOptions(t *testing.T) {
 	doc := []byte(`{"provider":{"deepseek":{"options":{"timeout":1},"options":{"timeout":2}}}}`)
 
-	out, patched, err := patchOpenCodeBaseURLs(doc, []string{"deepseek"})
+	out, patched, err := patchOpenCodeBaseURLs(doc, map[string]string{"deepseek": proxyBaseURLV1})
 	if err == nil {
 		t.Fatalf("expected an error for duplicated options, got patched=%d out=%s", patched, out)
 	}
@@ -148,7 +148,7 @@ func TestPatchOpenCodeBaseURLs_SkipsNonObjectOptions(t *testing.T) {
   }
 }`)
 
-	out, patched, err := patchOpenCodeBaseURLs(doc, []string{"broken", "deepseek"})
+	out, patched, err := patchOpenCodeBaseURLs(doc, map[string]string{"broken": proxyBaseURLV1, "deepseek": proxyBaseURLV1})
 	if err != nil {
 		t.Fatalf("patch: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestLoadOpenCodeConfig_ToleratesBOM(t *testing.T) {
 func TestPatchOpenCodeBaseURLs_UsesNearestLineEnding(t *testing.T) {
 	doc := []byte("{\n  \"provider\": {\n    \"deepseek\": {\r\n      \"options\": {\r\n        \"timeout\": 1\r\n      }\r\n    }\r\n  }\n}\n")
 
-	out, patched, err := patchOpenCodeBaseURLs(doc, []string{"deepseek"})
+	out, patched, err := patchOpenCodeBaseURLs(doc, map[string]string{"deepseek": proxyBaseURLV1})
 	if err != nil || patched != 1 {
 		t.Fatalf("patched=%d err=%v", patched, err)
 	}
@@ -202,7 +202,7 @@ func TestPatchOpenCodeBaseURLs_UsesNearestLineEnding(t *testing.T) {
 func TestPatchOpenCodeBaseURLs_KeepsCRLF(t *testing.T) {
 	doc := []byte("{\r\n  \"provider\": {\r\n    \"deepseek\": {\r\n      \"options\": {\r\n        \"timeout\": 1\r\n      }\r\n    }\r\n  }\r\n}\r\n")
 
-	out, patched, err := patchOpenCodeBaseURLs(doc, []string{"deepseek"})
+	out, patched, err := patchOpenCodeBaseURLs(doc, map[string]string{"deepseek": proxyBaseURLV1})
 	if err != nil || patched != 1 {
 		t.Fatalf("patched=%d err=%v, want 1 and no error", patched, err)
 	}
@@ -237,7 +237,7 @@ func TestMaybePatchOpenCodeBaseURL_TempWriteAndOneTimeBackup(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	if patched, err := maybePatchOpenCodeBaseURL(path, active); err != nil || patched != 1 {
+	if patched, err := maybePatchOpenCodeBaseURL(path, active, nil); err != nil || patched != 1 {
 		t.Fatalf("patched=%d err=%v", patched, err)
 	}
 
@@ -266,7 +266,7 @@ func TestMaybePatchOpenCodeBaseURL_TempWriteAndOneTimeBackup(t *testing.T) {
 	}
 
 	// Second run: nothing to patch, and the backup must not be overwritten.
-	if patched, err := maybePatchOpenCodeBaseURL(path, active); err != nil || patched != 0 {
+	if patched, err := maybePatchOpenCodeBaseURL(path, active, nil); err != nil || patched != 0 {
 		t.Fatalf("second run patched=%d err=%v, want 0 and no error", patched, err)
 	}
 	again, err := os.ReadFile(path + autoconfBackupSuffix)
@@ -308,7 +308,7 @@ func TestMaybePatchOpenCodeBaseURL_KeepsSymlink(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	if patched, err := maybePatchOpenCodeBaseURL(link, active); err != nil || patched != 1 {
+	if patched, err := maybePatchOpenCodeBaseURL(link, active, nil); err != nil || patched != 1 {
 		t.Fatalf("patched=%d err=%v", patched, err)
 	}
 
@@ -359,7 +359,7 @@ func TestMaybePatchOpenCodeBaseURL_RespectsReadOnlyConfig(t *testing.T) {
 	active := []autoDiscoveredProvider{
 		{ProviderID: "deepseek", ModelID: "deepseek-chat", UpstreamURL: "https://api.deepseek.com", IsOpenAICompat: true},
 	}
-	patched, err := maybePatchOpenCodeBaseURL(path, active)
+	patched, err := maybePatchOpenCodeBaseURL(path, active, nil)
 	if patched != 0 {
 		t.Errorf("patched = %d, want 0 for a read-only config", patched)
 	}

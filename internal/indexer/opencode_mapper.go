@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/carsteneu/yesmem/internal/models"
 )
@@ -128,7 +129,7 @@ func mapOpencodeMessages(dbMsgs []opencodeDBMessage) []models.Message {
 				Sequence:    seq,
 			}
 			if len(toolOutput) > 10240 {
-				trMsg.Content = toolOutput[:10240]
+				trMsg.Content = previewBytes(toolOutput, 10240)
 				trMsg.ContentBlob = []byte(toolOutput)
 			} else {
 				trMsg.Content = toolOutput
@@ -161,37 +162,41 @@ func formatToolInput(input json.RawMessage) string {
 // carries state.content text entries, and its state.error is a JSON object
 // ({"type":...,"message":...}) rather than a plain string.
 //
-// The joined content is capped at the same bound the mapper applies to the
-// stored tool_result preview (10240 bytes in mapOpencodeMessages): the content
-// originates from the local opencode database, so the bound is linear in the
-// session's own size — but a pathological foreign part must not be retained
-// verbatim without limit.
+// The full joined text is returned untruncated so the mapper can store it in
+// the blob (the 10240 preview bound applies only to the content column, via
+// previewBytes). Capping here would destroy bytes before the blob exists —
+// they could never be recovered by any later read.
 func toolOutputText(st *opencodeToolState) string {
 	if st.Output != "" {
 		return st.Output
 	}
 	var texts []string
-	joined := 0
 	for _, c := range st.Content {
 		if c.Type == "text" && c.Text != "" {
 			texts = append(texts, c.Text)
-			joined += len(c.Text)
-			if joined >= 10240 {
-				break
-			}
 		}
 	}
 	if len(texts) > 0 {
-		out := strings.Join(texts, "")
-		if len(out) > 10240 {
-			out = out[:10240]
-		}
-		return out
+		return strings.Join(texts, "")
 	}
 	if st.Status == "error" || len(st.Error) > 0 {
 		return toolErrorText(st.Error)
 	}
 	return ""
+}
+
+// previewBytes returns the longest valid-UTF-8 prefix of s with at most
+// limit bytes. A rune straddling the limit is dropped whole, so the result
+// may be shorter than the limit — that is correct, never a split rune.
+func previewBytes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	n := limit
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func toolErrorText(raw json.RawMessage) string {

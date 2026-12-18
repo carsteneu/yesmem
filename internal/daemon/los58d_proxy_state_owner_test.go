@@ -33,6 +33,7 @@ func TestLos58dSetProxyStateRefusesAForeignPeerForAThreadKey(t *testing.T) {
 		"eagerstub:ses_victim",
 		"sawtooth:ses_victim",
 		"session_model:ses_victim",
+		"briefing:ses_victim",
 	} {
 		resp := h.Handle(Request{Method: "set_proxy_state", Params: map[string]any{
 			"key": key, "value": "written-by-a-foreign-client", "_peer_pid": 4242,
@@ -135,6 +136,8 @@ func TestLos58dDeleteProxyStatePrefixRefusesAForeignPeerForAThreadFamily(t *test
 		"sawtooth:",
 		"session_model:ses_victim",
 		"source_agent:opencode:",
+		"briefing:",
+		"briefi",
 	} {
 		resp := h.Handle(Request{Method: "delete_proxy_state_prefix", Params: map[string]any{
 			"prefix": prefix, "_peer_pid": 4242,

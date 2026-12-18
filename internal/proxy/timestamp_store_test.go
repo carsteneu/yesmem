@@ -404,12 +404,6 @@ func TestStripMetaPrefixText_WithInjects(t *testing.T) {
 
 func TestInjectTimestamps_WithExtendedMeta(t *testing.T) {
 	ts := NewTimestampStore()
-	ts.Store("t1", 3, &TimestampMeta{
-		Timestamp:     "Di 2026-05-12 12:00:00",
-		Delta:         "5s",
-		ThinkReminder: "Think!",
-	})
-
 	msgs := []any{
 		map[string]any{"role": "user", "content": "first"},         // msg:1
 		map[string]any{"role": "assistant", "content": "answer"},   // msg:2
@@ -417,6 +411,12 @@ func TestInjectTimestamps_WithExtendedMeta(t *testing.T) {
 		map[string]any{"role": "assistant", "content": "answer 2"}, // msg:4
 		map[string]any{"role": "user", "content": "third"},         // msg:5 — current
 	}
+	ts.Store("t1", 3, &TimestampMeta{
+		Timestamp:     "Di 2026-05-12 12:00:00",
+		Delta:         "5s",
+		ThinkReminder: "Think!",
+		AssocAnchor:   collapseAnchor(msgs, 3),
+	})
 
 	n := InjectTimestamps(ts, "t1", msgs, 4, 0, 0)
 	if n != 4 {
@@ -432,14 +432,16 @@ func TestInjectTimestamps_WithExtendedMeta(t *testing.T) {
 
 func TestInjectTimestamps_ReAnnotatesExtendedMeta(t *testing.T) {
 	ts := NewTimestampStore()
-	ts.Store("t1", 1, &TimestampMeta{
-		Timestamp: "Di 2026-05-12 12:00:00",
-		SkillEval: "Skills!",
-	})
-
 	msgs := []any{
 		map[string]any{"role": "user", "content": "[msg:999] old prefix\n[skill-eval] old skills\nreal content"},
 	}
+	ts.Store("t1", 1, &TimestampMeta{
+		Timestamp: "Di 2026-05-12 12:00:00",
+		SkillEval: "Skills!",
+		// InjectTimestamps strips the old meta prefix before the anchor
+		// check, so the anchor must cover the stripped message text.
+		AssocAnchor: collapseAnchor([]any{map[string]any{"role": "user", "content": "old prefix\n[skill-eval] old skills\nreal content"}}, 1),
+	})
 
 	n := InjectTimestamps(ts, "t1", msgs, 1, 0, 0)
 	if n != 1 {

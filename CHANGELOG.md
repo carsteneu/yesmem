@@ -5,6 +5,47 @@ All notable changes to YesMem are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add gemini feature-gate block to defaults, migration and setup template
+- Patch configured google/google-ai-plan baseURL to /v1beta
+- Route Gemini custom-method Interactions URIs through the pipeline
+
+### Changed
+
+- Drop unused ungated replay wrappers, fix tool-chain test token
+
+### Fixed
+
+- Case-insensitive Bearer scheme check for Gemini target routing
+- Anchor Interactions path match and pick Gemini target by credential scheme
+- Replace-in-place system blocks on resend, cap briefingCache in prune registry
+- Scope briefing proxy_state family, guard empty persist/restore, dedup system blocks
+- Keep briefing+identity byte-stable for whole session, persist snapshot for session keys
+- Anchor mismatch scrubs every frozen hint, not just assoc
+- Never freeze think-reminder onto tool_result turns
+- Gate all hint replay paths, mirror assistant-owned guard, fix all-off/flip replay
+- Anchor before Store, gate timestamps-path replay by feature flags
+- Stable pure-hint prefix at timestamps=false, no late assistant stamps
+- Deliver frozen skill-eval/think on all gates, decouple briefing snapshot from think guard
+- Stop prefix drift — no invented assistant times, frozen skill-eval/think reminders
+- Apply cold-review fixes — Anthropic retry must not poison the frozen entry
+- Make associative injection prefix-cache-stable across turns and retries
+- Deliver OpenCode associative context without timestamps
+- Harden empty-import grace, pin boundaries, correct gate attribution
+- Return promptly when there is nothing to import
+- Drop duplicate debug key from generated config template
+- Round-trip custom tools, array outputs and non-message items in /v1/responses adapter
+
+### Testing
+
+- Regenerate synthetic golden fixtures for always-on identity block
+- RED tests for assoc cache stability (3 cases)
+- Use a generic fixture path in the developer-hoist assertion
+- Use a generic fixture path in the developer-hoist assertion
+
 ## [2.6.0] - 2026-12-11
 
 ### Added
@@ -60,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep private blocklist literals in sync scripts only
 - Neutralize private host and model literals in mirror fixtures
 - Invisible blamed options and expansion refusal (#178)
 - Review fixes for operation gate (#179)
@@ -197,6 +239,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- V2.6.0
 - Changelog entry for #169 tracing gate
 - Document the --no-push option
 - Name the fourth provenance state a daemon save creates
@@ -217,6 +260,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Testing
 
+- Wait for inject socket recorder before asserting writes
+- Align hold watchdog window and llmCompleteOpts AST guard
 - Bound four tightened counter assertions with their field separator
 - Pin the hint's wire shape, the subagent gate and the record-before-suggest order
 - Pin the retry gate on the OpenAI wire recorder

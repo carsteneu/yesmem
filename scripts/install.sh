@@ -3,6 +3,19 @@ set -euo pipefail
 
 REPO="carsteneu/yesmem"
 INSTALL_DIR="${YESMEM_INSTALL_DIR:-$HOME/.local/bin}"
+# Release feed defaults to GitHub; the VM release gate overrides both URLs to
+# exercise this exact script against a local release-candidate server.
+RELEASE_API_URL="${YESMEM_RELEASE_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
+RELEASE_DOWNLOAD_BASE="${YESMEM_RELEASE_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download}"
+# Scheme guard: https anywhere; http only for loopback / user-net guest.
+case "${RELEASE_API_URL}" in
+    https://*|http://127.0.0.1:*|http://localhost:*|http://10.0.2.2:*) ;;
+    *) printf 'error: unsupported RELEASE_API_URL scheme (https or loopback http only)\n' >&2; exit 1 ;;
+esac
+case "${RELEASE_DOWNLOAD_BASE}" in
+    https://*|http://127.0.0.1:*|http://localhost:*|http://10.0.2.2:*) ;;
+    *) printf 'error: unsupported RELEASE_DOWNLOAD_BASE scheme (https or loopback http only)\n' >&2; exit 1 ;;
+esac
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -27,7 +40,7 @@ info "Detected ${OS}/${ARCH}"
 
 # Get latest version from GitHub API
 info "Checking latest release..."
-LATEST=$(curl -fsSL --connect-timeout 10 --max-time 20 "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
+LATEST=$(curl -fsSL --connect-timeout 10 --max-time 20 "${RELEASE_API_URL}" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
 [ -z "$LATEST" ] && error "Could not determine latest version. Check https://github.com/${REPO}/releases"
 VERSION="${LATEST#v}"
 info "Latest version: ${LATEST}"
@@ -44,8 +57,8 @@ fi
 
 # Download binary and checksums
 ASSET="yesmem_${VERSION}_${OS}_${ARCH}.tar.gz"
-DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${LATEST}/${ASSET}"
-CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${LATEST}/checksums.txt"
+DOWNLOAD_URL="${RELEASE_DOWNLOAD_BASE}/${LATEST}/${ASSET}"
+CHECKSUMS_URL="${RELEASE_DOWNLOAD_BASE}/${LATEST}/checksums.txt"
 
 info "Downloading ${ASSET}..."
 curl -fsSL --connect-timeout 10 --max-time 120 -o "${TMP_DIR}/${ASSET}" "$DOWNLOAD_URL" || error "Download failed. Check https://github.com/${REPO}/releases/tag/${LATEST}"
